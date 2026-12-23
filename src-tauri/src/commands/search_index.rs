@@ -18,6 +18,7 @@ use walkdir::WalkDir;
 use super::search::{extract_graph_links, extract_title, normalize_graph_alias};
 
 const MAX_INDEXED_FILES: usize = 100_000;
+const MAX_TANTIVY_SEGMENTS: usize = 16;
 const TOKENIZER_NAME: &str = "hybrid_cjk_code";
 const TANTIVY_SCHEMA_VERSION: u32 = 1;
 
@@ -837,6 +838,14 @@ fn sync_state_with_disk(state: &mut ProjectIndexState, project_path: &str) -> Re
         writer
             .commit()
             .map_err(|e| format!("Failed to commit search index: {e}"))?;
+        if let Ok(segment_ids) = state.index.searchable_segment_ids() {
+            if segment_ids.len() > MAX_TANTIVY_SEGMENTS {
+                let _ = writer.merge(&segment_ids).wait();
+            }
+        }
+        writer
+            .wait_merging_threads()
+            .map_err(|e| format!("Failed to finish search index merge: {e}"))?;
         state
             .reader
             .reload()
@@ -1215,6 +1224,45 @@ mod tests {
         assert_eq!(snap2.candidates.len(), 1);
         let mtime2 = fs::metadata(&meta_path).unwrap().modified().unwrap();
         assert_eq!(mtime1, mtime2);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn incremental_syncs_merge_tantivy_segments_and_keep_segment_count_bounded() {
+        let root = std::env::temp_dir().join(format!("llm-wiki-seg-merge-{}", Uuid::new_v4()));
+        let concepts = root.join("wiki").join("concepts");
+        fs::create_dir_all(&concepts).unwrap();
+        let pp = root.to_string_lossy().to_string();
+
+        // Perform 25 separate incremental syncs (each adding a new file) so
+        // Tantivy would exceed MAX_TANTIVY_SEGMENTS if writer drop aborted merges.
+        for i in 0..25 {
+            fs::write(
+                concepts.join(format!("chip-{i:02}.md")),
+                format!("# Chip {i:02}\nSpecification for SEGCHIP{i:02}.\n"),
+            )
+            .unwrap();
+            let q = format!("SEGCHIP{i:02}");
+            let snap = sync_and_query_candidates(&pp, &q, &[q.to_lowercase()], 10).unwrap();
+            assert_eq!(snap.candidates.len(), 1);
+        }
+
+        let state_arc = get_or_init_project_index(&pp).unwrap();
+        let seg_count = {
+            let guard = state_arc.lock().unwrap();
+            guard.index.searchable_segment_ids().unwrap().len()
+        };
+        assert!(
+            seg_count <= MAX_TANTIVY_SEGMENTS,
+            "expected Tantivy segment count <= {MAX_TANTIVY_SEGMENTS}, got {seg_count}"
+        );
+
+        // First and last pages must both remain searchable after segment compaction.
+        let first = sync_and_query_candidates(&pp, "SEGCHIP00", &["segchip00".into()], 10).unwrap();
+        let last = sync_and_query_candidates(&pp, "SEGCHIP24", &["segchip24".into()], 10).unwrap();
+        assert_eq!(first.candidates.len(), 1);
+        assert_eq!(last.candidates.len(), 1);
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -1765,4 +1765,92 @@ describe("ingest-queue — multi-project background concurrent ingest", () => {
     })
     await stopAllBackgroundQueues()
   })
+
+  it("serializes enqueueInactiveProjectBatch through the live background bucket without clobbering processing status", async () => {
+    setBackgroundMultiProjectIngestEnabled(true)
+    const diskQueues = new Map<string, string>()
+    let resolveFirstTask: (files: string[]) => void = () => {}
+    mockWriteFile.mockImplementation(async (path: string, content: string) => {
+      diskQueues.set(path, content)
+    })
+    mockReadFile.mockImplementation(async (path: string) => {
+      const val = diskQueues.get(path)
+      if (val !== undefined) return val
+      throw new Error("ENOENT")
+    })
+    mockAutoIngest.mockImplementation(async (_pp: string, sourcePath: string) => {
+      if (sourcePath.endsWith("first.pdf")) {
+        return new Promise<string[]>((resolve) => {
+          resolveFirstTask = resolve
+        })
+      }
+      return ["wiki/sources/second.md"]
+    })
+
+    await enqueueInactiveProjectBatch(TEST_ID_B, TEST_PATH_B, [
+      { sourcePath: `${TEST_PATH_B}/raw/sources/first.pdf`, folderContext: "" },
+    ])
+    await waitFor(() => getBackgroundQueueSummary().processing === 1)
+
+    // Re-enqueuing first.pdf plus a new second.pdf while first.pdf is in flight
+    // must keep first.pdf as "processing" on disk via saveBackgroundBucket.
+    await enqueueInactiveProjectBatch(TEST_ID_B, TEST_PATH_B, [
+      { sourcePath: `${TEST_PATH_B}/raw/sources/first.pdf`, folderContext: "" },
+      { sourcePath: `${TEST_PATH_B}/raw/sources/second.pdf`, folderContext: "" },
+    ])
+    const saved = JSON.parse(diskQueues.get(`${TEST_PATH_B}/.llm-wiki/ingest-queue.json`) ?? "[]") as Array<{
+      sourcePath: string
+      status: string
+    }>
+    const firstOnDisk = saved.find((t) => t.sourcePath.endsWith("first.pdf"))
+    expect(firstOnDisk?.status).toBe("processing")
+
+    resolveFirstTask(["wiki/sources/first.md"])
+    await waitFor(() => getBackgroundQueueSummary().processing === 0 && getBackgroundQueueSummary().pending === 0)
+    await stopAllBackgroundQueues()
+  })
+
+  it("auto-resumes a background bucket after a usage-limit pause", async () => {
+    vi.useFakeTimers()
+    try {
+      setBackgroundMultiProjectIngestEnabled(true)
+      const diskQueues = new Map<string, string>()
+      let attempts = 0
+      mockWriteFile.mockImplementation(async (path: string, content: string) => {
+        diskQueues.set(path, content)
+      })
+      mockReadFile.mockImplementation(async (path: string) => {
+        const val = diskQueues.get(path)
+        if (val !== undefined) return val
+        throw new Error("ENOENT")
+      })
+      mockAutoIngest.mockImplementation(async () => {
+        attempts += 1
+        if (attempts === 1) {
+          throw new Error("429 rate limit exceeded: usage limit reached")
+        }
+        return ["wiki/sources/recovered.md"]
+      })
+
+      await enqueueInactiveProjectBatch(TEST_ID_B, TEST_PATH_B, [
+        { sourcePath: `${TEST_PATH_B}/raw/sources/rate-limited.pdf`, folderContext: "" },
+      ])
+      await vi.advanceTimersByTimeAsync(10)
+      expect(attempts).toBe(1)
+      expect(getBackgroundQueueSummary().pending).toBe(1)
+
+      // Advance past the usage-limit cooldown (15 min) and verify auto-resume completes it.
+      await vi.advanceTimersByTimeAsync(15 * 60 * 1000 + 50)
+      expect(attempts).toBe(2)
+      expect(getBackgroundQueueSummary()).toEqual({
+        activeProjects: 0,
+        pending: 0,
+        processing: 0,
+        failed: 0,
+      })
+      await stopAllBackgroundQueues()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

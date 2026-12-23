@@ -74,6 +74,7 @@ interface BackgroundProjectBucket {
   commitCoordinator: IngestCommitCoordinator
   writeChain: Promise<void>
   paused: boolean
+  usageLimitTimer: ReturnType<typeof setTimeout> | null
   completedSinceIdle: number
 }
 
@@ -144,10 +145,34 @@ export function isBackgroundMultiProjectIngestEnabled(): boolean {
   return backgroundMultiProjectEnabled
 }
 
+function clearBackgroundUsageLimitTimer(bucket: BackgroundProjectBucket): void {
+  if (bucket.usageLimitTimer) {
+    clearTimeout(bucket.usageLimitTimer)
+    bucket.usageLimitTimer = null
+  }
+}
+
+function scheduleBackgroundUsageLimitAutoResume(bucket: BackgroundProjectBucket): void {
+  clearBackgroundUsageLimitTimer(bucket)
+  bucket.usageLimitTimer = setTimeout(() => {
+    bucket.usageLimitTimer = null
+    if (!backgroundMultiProjectEnabled || backgroundQueues.get(bucket.projectId) !== bucket) {
+      return
+    }
+    if (!bucket.paused) return
+    bucket.paused = false
+    console.log(
+      `[Ingest Queue:BG] Resuming background project (${bucket.projectId}) after usage-limit cooldown`,
+    )
+    void processBackgroundQueues()
+  }, USAGE_LIMIT_AUTO_RESUME_MS)
+}
+
 export async function stopAllBackgroundQueues(): Promise<void> {
   backgroundMultiProjectEnabled = false
   const buckets = [...backgroundQueues.values()]
   for (const bucket of buckets) {
+    clearBackgroundUsageLimitTimer(bucket)
     for (const run of bucket.activeRuns.values()) {
       run.controller.abort()
       run.releaseCommitTurn()
@@ -197,6 +222,7 @@ function getOrCreateBackgroundBucket(
     commitCoordinator: new IngestCommitCoordinator(),
     writeChain: Promise.resolve(),
     paused: false,
+    usageLimitTimer: null,
     completedSinceIdle: 0,
   }
   backgroundQueues.set(projectId, bucket)
@@ -541,11 +567,52 @@ export async function enqueueInactiveProjectBatch(
   const pp = normalizePath(projectPath)
   const ids: string[] = []
   let written = false
+  let usedLiveBucket = false
   const operation = inactiveQueueWrite.then(async () => {
     // restoreQueue sets currentProjectId before waiting for this write. If the
     // user opened this project meanwhile, leave queuing to the active scanner
     // instead of racing its in-memory queue with a stale disk snapshot.
     if (currentProjectId === projectId) return
+    const bgBucket = backgroundQueues.get(projectId)
+    if (bgBucket) {
+      for (const file of files) {
+        const normalizedSourcePath = normalizePath(file.sourcePath)
+        const sourcePath = normalizedSourcePath.startsWith(`${pp}/`)
+          ? normalizedSourcePath.slice(pp.length + 1)
+          : normalizedSourcePath
+        const existing = bgBucket.tasks.find((task) =>
+          task.projectId === projectId &&
+          task.status !== "done" &&
+          normalizePath(task.sourcePath) === sourcePath
+        )
+        if (existing) {
+          if (existing.status !== "processing" && !bgBucket.activeRuns.has(existing.id)) {
+            existing.status = "pending"
+            existing.error = null
+            existing.retryCount = 0
+            existing.folderContext = file.folderContext || existing.folderContext
+          }
+          ids.push(existing.id)
+          continue
+        }
+        const task: IngestTask = {
+          id: generateId(),
+          projectId,
+          sourcePath,
+          folderContext: file.folderContext,
+          status: "pending",
+          addedAt: Date.now(),
+          error: null,
+          retryCount: 0,
+        }
+        bgBucket.tasks.push(task)
+        ids.push(task.id)
+      }
+      await saveBackgroundBucket(bgBucket)
+      written = true
+      usedLiveBucket = true
+      return
+    }
     const persisted = await loadQueue(pp, projectId)
     if (currentProjectId === projectId) return
     for (const file of files) {
@@ -559,10 +626,12 @@ export async function enqueueInactiveProjectBatch(
         normalizePath(task.sourcePath) === sourcePath
       )
       if (existing) {
-        existing.status = "pending"
-        existing.error = null
-        existing.retryCount = 0
-        existing.folderContext = file.folderContext || existing.folderContext
+        if (existing.status !== "processing") {
+          existing.status = "pending"
+          existing.error = null
+          existing.retryCount = 0
+          existing.folderContext = file.folderContext || existing.folderContext
+        }
         ids.push(existing.id)
         continue
       }
@@ -589,7 +658,11 @@ export async function enqueueInactiveProjectBatch(
   })
   await operation
   if (written && backgroundMultiProjectEnabled && currentProjectId !== projectId) {
-    void syncAndKickBackgroundProject(projectId, pp)
+    if (usedLiveBucket) {
+      void processBackgroundQueues()
+    } else {
+      void syncAndKickBackgroundProject(projectId, pp)
+    }
   }
   return written ? ids : []
 }
@@ -638,6 +711,7 @@ export async function discardInactiveProjectTasksForSources(
         removed = doomed.length
         await saveBackgroundBucket(bgBucket)
         if (bgBucket.tasks.length === 0 && bgBucket.activeRuns.size === 0) {
+          clearBackgroundUsageLimitTimer(bgBucket)
           backgroundQueues.delete(projectId)
         }
         notifyBackgroundSummaryListeners()
@@ -1086,6 +1160,7 @@ export function clearQueueState(): void {
   activeQueueWriteRunning = false
   for (const request of pendingActiveQueueWrites.splice(0)) request.resolve()
   for (const bucket of backgroundQueues.values()) {
+    clearBackgroundUsageLimitTimer(bucket)
     for (const run of bucket.activeRuns.values()) {
       run.controller.abort()
       run.releaseCommitTurn()
@@ -1142,6 +1217,7 @@ export async function pauseQueue(): Promise<void> {
       commitCoordinator,
       writeChain: Promise.resolve(),
       paused: false,
+      usageLimitTimer: null,
       completedSinceIdle,
     }
     backgroundQueues.set(pausedProjectId, bucket)
@@ -1246,6 +1322,7 @@ export async function restoreQueue(
   // promote its live tasks & active runs right back to the foreground!
   const promoted = backgroundQueues.get(projectId)
   if (promoted) {
+    clearBackgroundUsageLimitTimer(promoted)
     backgroundQueues.delete(projectId)
     queue = promoted.tasks
     for (const [taskId, run] of promoted.activeRuns) {
@@ -1443,6 +1520,7 @@ async function runTask(
         task.error = `Paused after provider usage limit: ${message}`
         bgBucket.paused = true
         await saveBackgroundBucket(bgBucket)
+        scheduleBackgroundUsageLimitAutoResume(bgBucket)
         return
       }
       task.retryCount++
@@ -1511,6 +1589,7 @@ async function runTask(
     if (bgBucket && bgBucket.activeRuns.get(task.id) === run) {
       bgBucket.activeRuns.delete(task.id)
       if (bgBucket.tasks.length === 0 && bgBucket.activeRuns.size === 0) {
+        clearBackgroundUsageLimitTimer(bgBucket)
         backgroundQueues.delete(projectId)
       }
       notifyBackgroundSummaryListeners()

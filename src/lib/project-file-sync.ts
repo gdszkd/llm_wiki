@@ -229,6 +229,7 @@ export function startAllProjectFileSync(activeProject: WikiProject): void {
   const runId = ++allProjectsRunId
   if (isTauriFileSyncRuntime()) {
     void import("@/lib/ingest-queue").then((mod) => {
+      if (runId !== allProjectsRunId) return
       mod.setBackgroundMultiProjectIngestEnabled?.(true)
     })
     void listen<FileSyncPayload>("file-sync://changed", (event) => {
@@ -259,7 +260,7 @@ export function startAllProjectFileSync(activeProject: WikiProject): void {
 }
 
 export function stopAllProjectFileSync(options?: { keepActiveProjectId?: string }): void {
-  allProjectsRunId += 1
+  const stopRunId = ++allProjectsRunId
   allProjectsActiveProject = null
   allProjectsUnlistenChanged?.()
   allProjectsUnlistenChanged = null
@@ -271,6 +272,7 @@ export function stopAllProjectFileSync(options?: { keepActiveProjectId?: string 
       void stopProjectFileWatcher(bgProjectId).catch(() => {})
     }
     void import("@/lib/ingest-queue").then((mod) => {
+      if (stopRunId !== allProjectsRunId) return
       mod.setBackgroundMultiProjectIngestEnabled?.(false)
     })
   }
