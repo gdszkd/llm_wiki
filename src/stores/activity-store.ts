@@ -18,6 +18,36 @@ interface ActivityState {
   clearDone: () => void
 }
 
+export const MAX_ACTIVITY_ITEMS = 100
+export const MAX_ACTIVITY_DETAIL_CHARS = 8_000
+
+function trimActivityDetail(text: string): string {
+  if (text.length <= MAX_ACTIVITY_DETAIL_CHARS) return text
+  const prefix = "…\n"
+  const keep = MAX_ACTIVITY_DETAIL_CHARS - prefix.length
+  return prefix + text.slice(text.length - keep)
+}
+
+function pruneActivityItems(items: ActivityItem[]): ActivityItem[] {
+  if (items.length <= MAX_ACTIVITY_ITEMS) return items
+  const running = items.filter((item) => item.status === "running")
+  if (running.length >= MAX_ACTIVITY_ITEMS) {
+    return running.slice(0, MAX_ACTIVITY_ITEMS)
+  }
+  const remainingSlots = MAX_ACTIVITY_ITEMS - running.length
+  const kept: ActivityItem[] = []
+  let nonRunningCount = 0
+  for (const item of items) {
+    if (item.status === "running") {
+      kept.push(item)
+    } else if (nonRunningCount < remainingSlots) {
+      kept.push(item)
+      nonRunningCount += 1
+    }
+  }
+  return kept
+}
+
 let counter = 0
 
 export const useActivityStore = create<ActivityState>((set) => ({
@@ -26,25 +56,43 @@ export const useActivityStore = create<ActivityState>((set) => ({
   addItem: (item) => {
     const id = `activity-${++counter}`
     set((state) => ({
-      items: [
-        { ...item, id, createdAt: Date.now() },
+      items: pruneActivityItems([
+        {
+          ...item,
+          detail: trimActivityDetail(item.detail),
+          id,
+          createdAt: Date.now(),
+        },
         ...state.items,
-      ],
+      ]),
     }))
     return id
   },
 
   updateItem: (id, updates) =>
     set((state) => ({
-      items: state.items.map((item) =>
-        item.id === id ? { ...item, ...updates } : item
+      items: pruneActivityItems(
+        state.items.map((item) =>
+          item.id === id
+            ? {
+                ...item,
+                ...updates,
+                detail:
+                  updates.detail !== undefined
+                    ? trimActivityDetail(updates.detail)
+                    : item.detail,
+              }
+            : item
+        ),
       ),
     })),
 
   appendDetail: (id, text) =>
     set((state) => ({
       items: state.items.map((item) =>
-        item.id === id ? { ...item, detail: item.detail + text } : item
+        item.id === id
+          ? { ...item, detail: trimActivityDetail(item.detail + text) }
+          : item
       ),
     })),
 

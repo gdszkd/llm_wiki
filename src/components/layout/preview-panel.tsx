@@ -82,6 +82,8 @@ export function PreviewPanel() {
       .catch((err) => console.error("Failed to save:", err))
   }, [setFileContent])
 
+  const pendingSaveRef = useRef<{ path: string; markdown: string } | null>(null)
+
   const handleSave = useCallback(
     (markdown: string, options?: { immediate?: boolean }) => {
       if (!selectedFile) return
@@ -91,11 +93,14 @@ export function PreviewPanel() {
       if (markdown === lastLoadedRef.current) return
       if (saveTimerRef.current) clearTimeout(saveTimerRef.current)
       if (options?.immediate) {
+        pendingSaveRef.current = null
         setFileContent(markdown)
         writeNow(selectedFile, markdown, true)
         return
       }
+      pendingSaveRef.current = { path: selectedFile, markdown }
       saveTimerRef.current = setTimeout(() => {
+        pendingSaveRef.current = null
         writeNow(selectedFile, markdown, true)
       }, 1000)
     },
@@ -105,6 +110,13 @@ export function PreviewPanel() {
   useEffect(() => {
     return () => {
       if (saveTimerRef.current) clearTimeout(saveTimerRef.current)
+      const pending = pendingSaveRef.current
+      if (pending) {
+        pendingSaveRef.current = null
+        writeFile(pending.path, pending.markdown).catch((err) =>
+          console.error("Failed to flush pending save on unmount:", err),
+        )
+      }
     }
   }, [])
 

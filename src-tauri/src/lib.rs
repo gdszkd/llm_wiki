@@ -549,6 +549,20 @@ fn tray_available<R: tauri::Runtime>(window: &tauri::Window<R>) -> bool {
         .unwrap_or(false)
 }
 
+pub(crate) const WINDOW_VISIBILITY_EVENT: &str = "llm-wiki:window-visibility";
+
+pub(crate) fn show_and_emit_main_window<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) {
+    let _ = window.unminimize();
+    let _ = window.show();
+    let _ = window.set_focus();
+    let _ = window.emit(WINDOW_VISIBILITY_EVENT, true);
+}
+
+pub(crate) fn hide_and_emit_main_window<R: tauri::Runtime>(window: &tauri::Window<R>) {
+    let _ = window.hide();
+    let _ = window.emit(WINDOW_VISIBILITY_EVENT, false);
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     apply_linux_webkit_compat_env();
@@ -556,9 +570,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(window) = app.get_webview_window("main") {
-                let _ = window.unminimize();
-                let _ = window.show();
-                let _ = window.set_focus();
+                show_and_emit_main_window(&window);
             }
         }))
         .plugin(tauri_plugin_opener::init())
@@ -734,7 +746,7 @@ pub fn run() {
                     }
                     "minimize" => {
                         if tray_available(window) {
-                            let _ = window.hide();
+                            hide_and_emit_main_window(window);
                         } else {
                             let _ = window.minimize();
                         }
@@ -759,7 +771,7 @@ pub fn run() {
                                 let _ = win.destroy();
                                 app.exit(0);
                             } else {
-                                let _ = win.hide();
+                                hide_and_emit_main_window(&win);
                             }
                         });
                     }
@@ -778,8 +790,7 @@ pub fn run() {
                 if !has_visible_windows {
                     use tauri::Manager;
                     if let Some(window) = app.get_webview_window("main") {
-                        let _ = window.show();
-                        let _ = window.set_focus();
+                        show_and_emit_main_window(&window);
                     }
                 }
             }

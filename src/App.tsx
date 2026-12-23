@@ -1,6 +1,7 @@
 import { useState, useEffect } from "react"
 import { open } from "@tauri-apps/plugin-dialog"
 import { invoke } from "@tauri-apps/api/core"
+import { listen } from "@tauri-apps/api/event"
 import { disable as disableAutostart, enable as enableAutostart, isEnabled as isAutostartEnabled } from "@tauri-apps/plugin-autostart"
 import i18n from "@/i18n"
 import { useWikiStore } from "@/stores/wiki-store"
@@ -35,6 +36,7 @@ function App() {
   const zoomLevel = useZoomStore((s) => s.level)
   const [showCreateDialog, setShowCreateDialog] = useState(false)
   const [loading, setLoading] = useState(true)
+  const [windowHidden, setWindowHidden] = useState(false)
 
   function isCurrentProject(proj: WikiProject): boolean {
     const current = useWikiStore.getState().project
@@ -141,6 +143,42 @@ function App() {
   useEffect(() => {
     setupAutoSave()
     startClipWatcher()
+  }, [])
+
+  // Unmount heavy UI trees (file tree DOM, graph/PDF/Mermaid views) and release
+  // cached file tree/preview text while the main window is hidden in the tray,
+  // keeping App-level background ingest, watchers, and scheduled imports alive.
+  useEffect(() => {
+    let unlisten: (() => void) | null = null
+    let disposed = false
+    const onFocus = () => setWindowHidden(false)
+    window.addEventListener("focus", onFocus)
+
+    void listen<boolean>("llm-wiki:window-visibility", (event) => {
+      const visible = Boolean(event.payload)
+      setWindowHidden(!visible)
+      if (!visible) {
+        const store = useWikiStore.getState()
+        store.setFileTree([])
+        store.setFileContent("")
+      }
+    })
+      .then((fn) => {
+        if (disposed) {
+          fn()
+        } else {
+          unlisten = fn
+        }
+      })
+      .catch(() => {
+        // Non-Tauri environments (e.g. browser preview / tests)
+      })
+
+    return () => {
+      disposed = true
+      window.removeEventListener("focus", onFocus)
+      unlisten?.()
+    }
   }, [])
 
   // Register global keyboard shortcuts
@@ -675,7 +713,11 @@ function App() {
 
   return (
     <>
-      <AppLayout onSwitchProject={handleSwitchProject} />
+      {windowHidden ? (
+        <div className="h-full bg-background" />
+      ) : (
+        <AppLayout onSwitchProject={handleSwitchProject} />
+      )}
       <CreateProjectDialog
         open={showCreateDialog}
         onOpenChange={setShowCreateDialog}

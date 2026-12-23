@@ -1315,7 +1315,7 @@ export async function restoreQueue(
   projectId: string,
   projectPath: string,
 ): Promise<void> {
-  queueEpoch += 1
+  const restoreEpoch = ++queueEpoch
   const pp = normalizePath(projectPath)
   // Defensive: reset in-memory state (should already be empty via
   // pauseQueue, but clearing again costs nothing).
@@ -1333,16 +1333,25 @@ export async function restoreQueue(
   currentProjectPath = pp
 
   await inactiveQueueWrite
+  if (currentProjectId !== projectId || queueEpoch !== restoreEpoch) return
 
   // If this project is already running seamlessly in the background pool,
   // promote its live tasks & active runs right back to the foreground!
   const promoted = backgroundQueues.get(projectId)
   if (promoted) {
     clearBackgroundUsageLimitTimer(promoted)
+    // Drain any in-flight saveBackgroundBucket write before promoting so an
+    // older background disk write cannot race with foreground saveQueue().
+    while (true) {
+      const pendingWrite = promoted.writeChain
+      await pendingWrite
+      if (promoted.writeChain === pendingWrite) break
+    }
+    if (currentProjectId !== projectId || queueEpoch !== restoreEpoch) return
     backgroundQueues.delete(projectId)
     queue = promoted.tasks
     for (const [taskId, run] of promoted.activeRuns) {
-      run.epoch = queueEpoch
+      run.epoch = restoreEpoch
       activeRuns.set(taskId, run)
     }
     // Any task still marked "processing" without a live activeRun (e.g. a
@@ -1531,10 +1540,29 @@ async function runTask(
         await saveBackgroundBucket(bgBucket)
         return
       }
+      if (
+        err instanceof Error
+        && "nonRetryable" in err
+        && (err as Error & { nonRetryable?: unknown }).nonRetryable === true
+      ) {
+        task.status = "failed"
+        task.error = message
+        await saveBackgroundBucket(bgBucket)
+        console.log(`[Ingest Queue:BG] Failed without retry (${projectId}): ${task.sourcePath} — ${message}`)
+        return
+      }
       if (isUsageLimitError(message)) {
         task.status = "pending"
         task.error = `Paused after provider usage limit: ${message}`
         bgBucket.paused = true
+        for (const [taskId, activeRun] of bgBucket.activeRuns) {
+          if (taskId === task.id) continue
+          const sibling = bgBucket.tasks.find((candidate) => candidate.id === taskId)
+          if (sibling?.projectId !== projectId || sibling.status !== "processing") continue
+          sibling.status = "pending"
+          sibling.error = `Paused after provider usage limit: ${message}`
+          activeRun.controller.abort()
+        }
         await saveBackgroundBucket(bgBucket)
         scheduleBackgroundUsageLimitAutoResume(bgBucket)
         return

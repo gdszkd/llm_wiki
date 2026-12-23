@@ -1930,4 +1930,150 @@ describe("ingest-queue — multi-project background concurrent ingest", () => {
     expect(JSON.parse(diskQueues.get(queuePath) ?? "[]")).toEqual([])
     await stopAllBackgroundQueues()
   })
+
+  it("aborts sibling background workers on usage-limit error and fails nonRetryable tasks immediately", async () => {
+    setBackgroundMultiProjectIngestEnabled(true)
+    setIngestWorkerLimit(2)
+    const queuePath = `${TEST_PATH_B}/.llm-wiki/ingest-queue.json`
+    const diskQueues = new Map<string, string>()
+    mockReadFile.mockImplementation(async (path: string) => {
+      const val = diskQueues.get(path)
+      if (val !== undefined) return val
+      throw new Error("ENOENT")
+    })
+    mockWriteFile.mockImplementation(async (path: string, content: string) => {
+      diskQueues.set(path, content)
+    })
+
+    let siblingAborted = false
+    let rejectFirst: (err: Error) => void = () => {}
+    mockAutoIngest.mockImplementation((_pp: string, sourcePath: string, _cfg: unknown, signal?: AbortSignal) => {
+      if (sourcePath.endsWith("a.pdf")) {
+        return new Promise<string[]>((_resolve, reject) => {
+          rejectFirst = reject
+        })
+      }
+      if (sourcePath.endsWith("b.pdf")) {
+        return new Promise<string[]>((_resolve, reject) => {
+          signal?.addEventListener("abort", () => {
+            siblingAborted = true
+            reject(new Error("aborted"))
+          })
+        })
+      }
+      const err = Object.assign(new Error("corrupt pdf"), { nonRetryable: true })
+      return Promise.reject(err)
+    })
+
+    await enqueueInactiveProjectBatch(TEST_ID_B, TEST_PATH_B, [
+      { sourcePath: `${TEST_PATH_B}/raw/sources/a.pdf`, folderContext: "" },
+      { sourcePath: `${TEST_PATH_B}/raw/sources/b.pdf`, folderContext: "" },
+    ])
+    await waitFor(() => getBackgroundQueueSummary().processing === 2)
+
+    rejectFirst(new Error("429 rate limit exceeded: usage limit"))
+    await waitFor(() => siblingAborted && getBackgroundQueueSummary().processing === 0)
+
+    const savedAfterLimit = JSON.parse(diskQueues.get(queuePath) ?? "[]") as Array<{
+      sourcePath: string
+      status: string
+      retryCount: number
+      error: string | null
+    }>
+    expect(savedAfterLimit).toHaveLength(2)
+    for (const t of savedAfterLimit) {
+      expect(t.status).toBe("pending")
+      expect(t.retryCount).toBe(0)
+      expect(t.error).toContain("Paused after provider usage limit")
+    }
+
+    await stopAllBackgroundQueues()
+
+    // Now verify nonRetryable fails immediately in background without burning retries
+    setBackgroundMultiProjectIngestEnabled(true)
+    setIngestWorkerLimit(1)
+    diskQueues.clear()
+    mockAutoIngest.mockClear()
+    await enqueueInactiveProjectBatch(TEST_ID_B, TEST_PATH_B, [
+      { sourcePath: `${TEST_PATH_B}/raw/sources/bad.pdf`, folderContext: "" },
+    ])
+    await waitFor(() => getBackgroundQueueSummary().failed === 1)
+    expect(mockAutoIngest).toHaveBeenCalledTimes(1)
+    const savedFailed = JSON.parse(diskQueues.get(queuePath) ?? "[]") as Array<{
+      status: string
+      retryCount: number
+    }>
+    expect(savedFailed[0]).toMatchObject({ status: "failed", retryCount: 0 })
+    await stopAllBackgroundQueues()
+  })
+
+  it("drains promoted.writeChain before promoting a background bucket to foreground", async () => {
+    setBackgroundMultiProjectIngestEnabled(true)
+    const queuePath = `${TEST_PATH_B}/.llm-wiki/ingest-queue.json`
+    const diskQueues = new Map<string, string>()
+    mockReadFile.mockImplementation(async (path: string) => {
+      const val = diskQueues.get(path)
+      if (val !== undefined) return val
+      throw new Error("ENOENT")
+    })
+
+    let releaseBgDoneWrite: () => void = () => {}
+    let bgDoneWriteHeld = false
+    let resolveBgTask: (files: string[]) => void = () => {}
+    const writeOrder: string[] = []
+    mockWriteFile.mockImplementation(async (path: string, content: string) => {
+      if (path === queuePath) {
+        const parsed = JSON.parse(content) as Array<{ sourcePath: string; status: string }>
+        if (!bgDoneWriteHeld && parsed.length === 1 && parsed[0].sourcePath.endsWith("second.pdf")) {
+          bgDoneWriteHeld = true
+          writeOrder.push("bg-done-start")
+          await new Promise<void>((resolve) => {
+            releaseBgDoneWrite = resolve
+          })
+          writeOrder.push("bg-done-end")
+        } else {
+          writeOrder.push(`write:${parsed.map((t) => `${t.sourcePath}:${t.status}`).join(",")}`)
+        }
+      }
+      diskQueues.set(path, content)
+    })
+
+    mockAutoIngest.mockImplementation(async (_pp: string, sourcePath: string) => {
+      if (sourcePath.endsWith("first.pdf")) {
+        return new Promise<string[]>((resolve) => {
+          resolveBgTask = resolve
+        })
+      }
+      return ["wiki/sources/second.md"]
+    })
+
+    await enqueueInactiveProjectBatch(TEST_ID_B, TEST_PATH_B, [
+      { sourcePath: `${TEST_PATH_B}/raw/sources/first.pdf`, folderContext: "" },
+      { sourcePath: `${TEST_PATH_B}/raw/sources/second.pdf`, folderContext: "" },
+    ])
+    await waitFor(() => getBackgroundQueueSummary().processing === 1)
+
+    // Complete first.pdf in background and hold its saveBackgroundBucket write.
+    resolveBgTask(["wiki/sources/first.md"])
+    await waitFor(() => bgDoneWriteHeld)
+
+    // Promote project B to foreground while bg writeChain is still in flight.
+    await pauseQueue()
+    let restoreFinished = false
+    const restorePromise = restoreQueue(TEST_ID_B, TEST_PATH_B).then(() => {
+      restoreFinished = true
+    })
+    await flushMicrotasks(10)
+    expect(restoreFinished).toBe(false)
+
+    // Once bg writeChain finishes, promotion completes and processes second.pdf cleanly.
+    releaseBgDoneWrite()
+    await restorePromise
+    await waitFor(() => getQueue().length === 0)
+    expect(writeOrder.indexOf("bg-done-end")).toBeGreaterThan(-1)
+    expect(writeOrder.indexOf("bg-done-end")).toBeLessThan(
+      writeOrder.findIndex((entry) => entry.includes("second.pdf:processing")),
+    )
+    await stopAllBackgroundQueues()
+  })
 })
