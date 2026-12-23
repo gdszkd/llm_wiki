@@ -229,39 +229,56 @@ function getOrCreateBackgroundBucket(
   return bucket
 }
 
+let inactiveQueueWrite: Promise<void> = Promise.resolve()
+
 async function syncAndKickBackgroundProject(
   projectId: string,
   projectPath: string,
 ): Promise<void> {
   if (!backgroundMultiProjectEnabled || currentProjectId === projectId) return
   const pp = normalizePath(projectPath)
-  const persisted = await loadQueue(pp, projectId)
-  if (!backgroundMultiProjectEnabled || currentProjectId === projectId) return
-  const bucket = getOrCreateBackgroundBucket(projectId, pp)
-  for (const diskTask of persisted) {
-    if (diskTask.projectId !== projectId || diskTask.status === "done") continue
-    const normalizedSource = normalizePath(diskTask.sourcePath)
-    const exists = bucket.tasks.find(
-      (t) => t.id === diskTask.id || normalizePath(t.sourcePath) === normalizedSource,
-    )
-    if (!exists) {
-      bucket.tasks.push({
-        ...diskTask,
-        status: diskTask.status === "processing" ? "pending" : diskTask.status,
-      })
-    } else if (
-      exists.status !== "processing" &&
-      !bucket.activeRuns.has(exists.id) &&
-      diskTask.status === "pending"
-    ) {
-      exists.status = "pending"
-      exists.error = null
-      exists.retryCount = 0
-      exists.folderContext = diskTask.folderContext || exists.folderContext
+  let shouldKick = false
+  const operation = inactiveQueueWrite.then(async () => {
+    if (!backgroundMultiProjectEnabled || currentProjectId === projectId) return
+    if (backgroundQueues.has(projectId)) {
+      // Live in-memory bucket is already the source of truth; re-reading disk
+      // while tasks are running/completing could re-inject a just-finished task.
+      shouldKick = true
+      return
     }
+    const persisted = await loadQueue(pp, projectId)
+    if (!backgroundMultiProjectEnabled || currentProjectId === projectId) return
+    if (backgroundQueues.has(projectId)) {
+      shouldKick = true
+      return
+    }
+    const tasksToLoad: IngestTask[] = []
+    for (const diskTask of persisted) {
+      if (diskTask.projectId !== projectId || diskTask.status === "done") continue
+      const normalizedSource = normalizePath(diskTask.sourcePath)
+      const exists = tasksToLoad.some(
+        (t) => t.id === diskTask.id || normalizePath(t.sourcePath) === normalizedSource,
+      )
+      if (!exists) {
+        tasksToLoad.push({
+          ...diskTask,
+          status: diskTask.status === "processing" ? "pending" : diskTask.status,
+        })
+      }
+    }
+    if (tasksToLoad.length === 0) return
+    const bucket = getOrCreateBackgroundBucket(projectId, pp)
+    bucket.tasks.push(...tasksToLoad)
+    notifyBackgroundSummaryListeners()
+    shouldKick = true
+  })
+  inactiveQueueWrite = operation.catch((err) => {
+    console.warn("[Ingest Queue] Failed to sync background project queue:", err)
+  })
+  await operation
+  if (shouldKick && backgroundMultiProjectEnabled && currentProjectId !== projectId) {
+    void processBackgroundQueues()
   }
-  notifyBackgroundSummaryListeners()
-  void processBackgroundQueues()
 }
 
 export async function wakeBackgroundProjectQueue(
@@ -305,7 +322,6 @@ let processedSinceDrain = false
 // Abort controller for the review-sweep LLM call so switching projects
 // cancels a long-running judgment instead of burning tokens.
 let sweepAbortController: AbortController | null = null
-let inactiveQueueWrite: Promise<void> = Promise.resolve()
 interface QueueWriteRequest {
   path: string
   snapshot: string

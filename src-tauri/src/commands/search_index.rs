@@ -18,7 +18,9 @@ use walkdir::WalkDir;
 use super::search::{extract_graph_links, extract_title, normalize_graph_alias};
 
 const MAX_INDEXED_FILES: usize = 100_000;
-const MAX_TANTIVY_SEGMENTS: usize = 16;
+const MAX_TANTIVY_SEGMENTS: usize = 24;
+const TARGET_TANTIVY_SEGMENTS: usize = 16;
+const MAX_COMPACT_SEGMENT_DOCS: u32 = 10_000;
 const TOKENIZER_NAME: &str = "hybrid_cjk_code";
 const TANTIVY_SCHEMA_VERSION: u32 = 1;
 
@@ -838,9 +840,14 @@ fn sync_state_with_disk(state: &mut ProjectIndexState, project_path: &str) -> Re
         writer
             .commit()
             .map_err(|e| format!("Failed to commit search index: {e}"))?;
-        if let Ok(segment_ids) = state.index.searchable_segment_ids() {
-            if segment_ids.len() > MAX_TANTIVY_SEGMENTS {
-                let _ = writer.merge(&segment_ids).wait();
+        if let Ok(segments) = state.index.searchable_segments() {
+            let segment_stats: Vec<(tantivy::SegmentId, u32)> = segments
+                .iter()
+                .map(|seg| (seg.id(), seg.meta().num_docs()))
+                .collect();
+            let to_merge = select_small_segments_to_merge(&segment_stats);
+            if to_merge.len() >= 2 {
+                let _ = writer.merge(&to_merge).wait();
             }
         }
         writer
@@ -859,10 +866,60 @@ fn sync_state_with_disk(state: &mut ProjectIndexState, project_path: &str) -> Re
     Ok(())
 }
 
+/// Choose only the smallest fragment segments to merge when total segment count
+/// exceeds `MAX_TANTIVY_SEGMENTS`, skipping large top-tier segments so 100k+
+/// vaults never suffer periodic monolith rewrites under the index lock.
+fn select_small_segments_to_merge(
+    segments: &[(tantivy::SegmentId, u32)],
+) -> Vec<tantivy::SegmentId> {
+    if segments.len() <= MAX_TANTIVY_SEGMENTS {
+        return Vec::new();
+    }
+    let mut small: Vec<(tantivy::SegmentId, u32)> = segments
+        .iter()
+        .copied()
+        .filter(|(_, docs)| *docs <= MAX_COMPACT_SEGMENT_DOCS)
+        .collect();
+    if small.len() < 2 {
+        return Vec::new();
+    }
+    small.sort_by_key(|(id, docs)| (*docs, *id));
+    let need_to_reduce = segments.len().saturating_sub(TARGET_TANTIVY_SEGMENTS);
+    let take_count = (need_to_reduce + 1).min(small.len());
+    small.into_iter().take(take_count).map(|(id, _)| id).collect()
+}
+
+/// Canonicalize `path` when it exists, or fall back to canonicalizing its
+/// nearest existing ancestor and re-attaching the deleted relative tail.
+pub(crate) fn canonicalize_best_effort(path: &Path) -> Option<PathBuf> {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return Some(canon);
+    }
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut current = path;
+    while let Some(parent) = current.parent() {
+        let Some(name) = current.file_name() else {
+            return None;
+        };
+        tail.push(name.to_os_string());
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        if let Ok(mut canon_parent) = fs::canonicalize(parent) {
+            for comp in tail.into_iter().rev() {
+                canon_parent.push(comp);
+            }
+            return Some(canon_parent);
+        }
+        current = parent;
+    }
+    None
+}
+
 fn project_index_key(project_path: &str) -> String {
-    let resolved = fs::canonicalize(project_path)
+    let resolved = canonicalize_best_effort(Path::new(project_path))
         .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_else(|_| project_path.to_string());
+        .unwrap_or_else(|| project_path.to_string());
     normalize_path(&resolved).trim_end_matches('/').to_string()
 }
 
@@ -872,8 +929,7 @@ pub(crate) fn invalidate_project_index_for_path(path: &Path) {
         return;
     };
     let norm_raw = normalize_path(&path.to_string_lossy());
-    let norm_canon = fs::canonicalize(path)
-        .ok()
+    let norm_canon = canonicalize_best_effort(path)
         .map(|p| normalize_path(&p.to_string_lossy()));
     let matches_prefix = |target: &str, prefix: &str| {
         let p = prefix.trim_end_matches('/');
@@ -1265,5 +1321,71 @@ mod tests {
         assert_eq!(last.candidates.len(), 1);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn small_segment_selector_skips_large_monolith_segments() {
+        let large_a = tantivy::SegmentId::generate_random();
+        let large_b = tantivy::SegmentId::generate_random();
+        let mut segments = vec![(large_a, 85_000), (large_b, 15_000)];
+        // Add 23 small segments (total = 25 > MAX_TANTIVY_SEGMENTS = 24)
+        for i in 0..23u32 {
+            segments.push((tantivy::SegmentId::generate_random(), i + 1));
+        }
+
+        let selected = select_small_segments_to_merge(&segments);
+        // Reducing 25 -> 16 requires merging 10 smallest segments into 1.
+        assert_eq!(selected.len(), 10);
+        assert!(!selected.contains(&large_a));
+        assert!(!selected.contains(&large_b));
+
+        // Verify selected segments are strictly the smallest ones (docs 1..=10).
+        let doc_map: HashMap<tantivy::SegmentId, u32> = segments.into_iter().collect();
+        let mut selected_docs: Vec<u32> = selected.iter().map(|id| doc_map[id]).collect();
+        selected_docs.sort();
+        assert_eq!(selected_docs, (1..=10).collect::<Vec<u32>>());
+
+        // When all segments exceed MAX_COMPACT_SEGMENT_DOCS, skip forced merge.
+        let all_large: Vec<(tantivy::SegmentId, u32)> = (0..26)
+            .map(|_| (tantivy::SegmentId::generate_random(), 20_000))
+            .collect();
+        assert!(select_small_segments_to_merge(&all_large).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deleted_file_under_symlink_invalidates_canonical_project_index() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!("llm-wiki-sym-del-{}", Uuid::new_v4()));
+        let real_root = base.join("real_vault");
+        let link_root = base.join("link_vault");
+        let real_concepts = real_root.join("wiki").join("concepts");
+        fs::create_dir_all(&real_concepts).unwrap();
+        symlink(&real_root, &link_root).unwrap();
+
+        let real_file = real_concepts.join("deleted-chip.md");
+        fs::write(&real_file, "# Deleted Chip\nSYMLINKCHIP99\n").unwrap();
+
+        let link_pp = link_root.to_string_lossy().to_string();
+        let snap = sync_and_query_candidates(&link_pp, "SYMLINKCHIP99", &["symlinkchip99".into()], 10)
+            .unwrap();
+        assert_eq!(snap.candidates.len(), 1);
+
+        let state_arc = get_or_init_project_index(&link_pp).unwrap();
+        assert!(state_arc.lock().unwrap().last_synced.is_some());
+
+        // Delete through the symlink path first (mirrors fs.rs delete_file),
+        // then invalidate using the now-nonexistent symlink path.
+        let link_file = link_root.join("wiki").join("concepts").join("deleted-chip.md");
+        fs::remove_file(&link_file).unwrap();
+        invalidate_project_index_for_path(&link_file);
+
+        assert!(
+            state_arc.lock().unwrap().last_synced.is_none(),
+            "invalidation must resolve parent symlink when target file is already deleted"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

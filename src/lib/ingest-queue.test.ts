@@ -1853,4 +1853,81 @@ describe("ingest-queue — multi-project background concurrent ingest", () => {
       vi.useRealTimers()
     }
   })
+
+  it("serializes wakeBackgroundProjectQueue with enqueueInactiveProjectBatch during initial bucket creation", async () => {
+    setBackgroundMultiProjectIngestEnabled(true)
+    const { wakeBackgroundProjectQueue } = await import("./ingest-queue")
+    const queuePath = `${TEST_PATH_B}/.llm-wiki/ingest-queue.json`
+    const diskQueues = new Map<string, string>([
+      [
+        queuePath,
+        JSON.stringify([
+          {
+            id: "persisted-1",
+            projectId: TEST_ID_B,
+            sourcePath: "raw/sources/existing.pdf",
+            folderContext: "",
+            status: "pending",
+            addedAt: Date.now(),
+            error: null,
+            retryCount: 0,
+          },
+        ]),
+      ],
+    ])
+
+    let releaseFirstRead: () => void = () => {}
+    let firstReadPaused = false
+    let readCount = 0
+    mockReadFile.mockImplementation(async (path: string) => {
+      if (path === queuePath) {
+        readCount += 1
+        if (readCount === 1) {
+          firstReadPaused = true
+          await new Promise<void>((resolve) => {
+            releaseFirstRead = resolve
+          })
+        }
+      }
+      const val = diskQueues.get(path)
+      if (val !== undefined) return val
+      throw new Error("ENOENT")
+    })
+    mockWriteFile.mockImplementation(async (path: string, content: string) => {
+      diskQueues.set(path, content)
+    })
+
+    const ingestedSources: string[] = []
+    mockAutoIngest.mockImplementation(async (_pp: string, sourcePath: string) => {
+      ingestedSources.push(sourcePath)
+      return [`wiki/sources/${sourcePath.split("/").pop()}.md`]
+    })
+
+    // Fire enqueueInactiveProjectBatch first and hold its disk read; then fire
+    // wakeBackgroundProjectQueue concurrently before bgBucket exists.
+    // Without serializing syncAndKickBackgroundProject through inactiveQueueWrite,
+    // wake would create bgBucket and finish existing.pdf while enqueue is paused,
+    // causing enqueue to overwrite disk with a stale snapshot and re-inject existing.pdf.
+    const enqueuePromise = enqueueInactiveProjectBatch(TEST_ID_B, TEST_PATH_B, [
+      { sourcePath: `${TEST_PATH_B}/raw/sources/fresh.pdf`, folderContext: "" },
+    ])
+    await waitFor(() => firstReadPaused)
+    const wakePromise = wakeBackgroundProjectQueue(TEST_ID_B, TEST_PATH_B)
+    await flushMicrotasks(10)
+    expect(ingestedSources).toEqual([])
+
+    releaseFirstRead()
+    await Promise.all([enqueuePromise, wakePromise])
+    await waitFor(
+      () => getBackgroundQueueSummary().processing === 0 && getBackgroundQueueSummary().pending === 0,
+    )
+
+    // Both tasks must run exactly once without stale disk overwrite or re-injection.
+    expect(ingestedSources.sort()).toEqual([
+      `${TEST_PATH_B}/raw/sources/existing.pdf`,
+      `${TEST_PATH_B}/raw/sources/fresh.pdf`,
+    ])
+    expect(JSON.parse(diskQueues.get(queuePath) ?? "[]")).toEqual([])
+    await stopAllBackgroundQueues()
+  })
 })

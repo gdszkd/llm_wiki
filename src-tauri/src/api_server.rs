@@ -2843,8 +2843,7 @@ pub(crate) fn invalidate_graph_cache_for_path(path: &Path) {
         return;
     };
     let raw_target = path.to_string_lossy().replace('\\', "/");
-    let canonical_target = fs::canonicalize(path)
-        .ok()
+    let canonical_target = crate::commands::search_index::canonicalize_best_effort(path)
         .map(|p| p.to_string_lossy().replace('\\', "/"));
     let matches_prefix = |target: &str, prefix: &str| {
         let trimmed = prefix.trim_end_matches('/');
