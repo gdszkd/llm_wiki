@@ -34,9 +34,9 @@ function App() {
   const setSelectedFile = useWikiStore((s) => s.setSelectedFile)
   const setActiveView = useWikiStore((s) => s.setActiveView)
   const zoomLevel = useZoomStore((s) => s.level)
+  const windowHidden = useWikiStore((s) => s.windowHidden)
   const [showCreateDialog, setShowCreateDialog] = useState(false)
   const [loading, setLoading] = useState(true)
-  const [windowHidden, setWindowHidden] = useState(false)
 
   function isCurrentProject(proj: WikiProject): boolean {
     const current = useWikiStore.getState().project
@@ -146,21 +146,28 @@ function App() {
   }, [])
 
   // Unmount heavy UI trees (file tree DOM, graph/PDF/Mermaid views) and release
-  // cached file tree/preview text while the main window is hidden in the tray,
-  // keeping App-level background ingest, watchers, and scheduled imports alive.
+  // cached file tree/preview text + module-level graph caches while the main
+  // window is hidden in the tray, keeping App-level background ingest, watchers,
+  // and scheduled imports alive.
   useEffect(() => {
     let unlisten: (() => void) | null = null
     let disposed = false
-    const onFocus = () => setWindowHidden(false)
+    const onFocus = () => useWikiStore.getState().setWindowHidden(false)
     window.addEventListener("focus", onFocus)
 
     void listen<boolean>("llm-wiki:window-visibility", (event) => {
       const visible = Boolean(event.payload)
-      setWindowHidden(!visible)
+      const store = useWikiStore.getState()
+      store.setWindowHidden(!visible)
       if (!visible) {
-        const store = useWikiStore.getState()
         store.setFileTree([])
         store.setFileContent("")
+        void import("@/lib/graph-relevance")
+          .then((mod) => mod.clearGraphCache())
+          .catch(() => {})
+        void import("@/lib/wiki-graph")
+          .then((mod) => mod.clearWikiGraphCache())
+          .catch(() => {})
       }
     })
       .then((fn) => {

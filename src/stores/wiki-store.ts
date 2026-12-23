@@ -470,6 +470,7 @@ interface WikiState {
   generalConfig: GeneralConfig
   graphUiState: GraphUiState
   dataVersion: number
+  windowHidden: boolean
 
   setProject: (project: WikiProject | null) => void
   setFileTree: (tree: FileNode[], options?: { syncPathIndex?: boolean }) => void
@@ -505,6 +506,7 @@ interface WikiState {
   setGraphUiState: (state: GraphUiState | ((current: GraphUiState) => GraphUiState)) => void
   resetGraphUiState: () => void
   bumpDataVersion: () => void
+  setWindowHidden: (hidden: boolean) => void
 }
 
 export const useWikiStore = create<WikiState>((set) => ({
@@ -557,6 +559,7 @@ export const useWikiStore = create<WikiState>((set) => ({
   },
 
   dataVersion: 0,
+  windowHidden: false,
 
   setProject: (project) => set({ project }),
   setFileTree: (fileTree, options) => {
@@ -770,6 +773,7 @@ export const useWikiStore = create<WikiState>((set) => ({
     })),
   resetGraphUiState: () => set({ graphUiState: createDefaultGraphUiState() }),
   bumpDataVersion: () => set((state) => ({ dataVersion: state.dataVersion + 1 })),
+  setWindowHidden: (windowHidden) => set({ windowHidden }),
 }))
 
 export type { WikiState, LlmConfig, SearchApiConfig, EmbeddingConfig, MultimodalConfig, OutputLanguage, ProxyConfig, ScheduledImportConfig, SourceWatchConfig, ApiConfig }

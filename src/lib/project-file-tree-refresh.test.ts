@@ -306,4 +306,47 @@ describe("refreshProjectFileTree", () => {
     expect(useWikiStore.getState().projectPathIndex.byPath.size).toBe(0)
     expect(useWikiStore.getState().dataVersion).toBe(0)
   })
+
+  it("skips directory scans while the window is hidden in the tray but still bumps dataVersion", async () => {
+    useWikiStore.setState({ windowHidden: true })
+    try {
+      await refreshProjectFileTree(project.path, {
+        projectId: project.id,
+        bumpDataVersion: true,
+      })
+      await flushMicrotasks()
+
+      expect(mocks.listDirectory).not.toHaveBeenCalled()
+      expect(useWikiStore.getState().fileTree).toEqual([])
+      expect(useWikiStore.getState().projectPathIndex.byPath.size).toBe(0)
+      expect(useWikiStore.getState().dataVersion).toBe(1)
+    } finally {
+      useWikiStore.setState({ windowHidden: false })
+    }
+  })
+
+  it("drops in-flight directory results if the window is hidden before listDirectory resolves", async () => {
+    mocks.listDirectory.mockImplementation(async (_path: string, options?: { maxDepth?: number }) => {
+      if (options?.maxDepth === 2) {
+        useWikiStore.setState({ windowHidden: true })
+        return shallowTree
+      }
+      return fullTree
+    })
+
+    try {
+      await refreshProjectFileTree(project.path, {
+        projectId: project.id,
+        bumpDataVersion: true,
+      })
+      await flushMicrotasks()
+
+      expect(mocks.listDirectory).toHaveBeenCalledTimes(1)
+      expect(useWikiStore.getState().fileTree).toEqual([])
+      expect(useWikiStore.getState().projectPathIndex.byPath.size).toBe(0)
+      expect(useWikiStore.getState().dataVersion).toBe(1)
+    } finally {
+      useWikiStore.setState({ windowHidden: false })
+    }
+  })
 })

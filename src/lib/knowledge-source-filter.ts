@@ -1,4 +1,5 @@
 import { normalizePath } from "@/lib/path-utils"
+import { naturalCompare } from "@/lib/natural-sort"
 
 export interface SourceLinkedPage {
   sources: readonly string[]
@@ -20,10 +21,7 @@ export function listPageSourceIdentities<T extends SourceLinkedPage>(pages: read
       if (key && !identities.has(key)) identities.set(key, trimmed)
     }
   }
-  return [...identities.values()].sort((a, b) => a.localeCompare(b, undefined, {
-    numeric: true,
-    sensitivity: "base",
-  }))
+  return [...identities.values()].sort(naturalCompare)
 }
 
 export function filterPagesBySource<T extends SourceLinkedPage>(

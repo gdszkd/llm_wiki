@@ -58,6 +58,17 @@ export async function refreshProjectFileTree(
   const refreshDisplayTree = options.refreshDisplayTree ?? true
   const refreshPathIndex = options.refreshPathIndex ?? true
 
+  // While the main window is hidden in the tray, skip full-vault directory IPC
+  // and path-index rebuilds so background ingest does not repopulate tens of
+  // thousands of UI tree nodes into the WebView heap. AppLayout remounts and
+  // refreshes the full tree automatically when the window is shown again.
+  if (useWikiStore.getState().windowHidden) {
+    if (options.bumpDataVersion && isStillCurrentProject(currentProjectId, normalizedProjectPath)) {
+      useWikiStore.getState().bumpDataVersion()
+    }
+    return
+  }
+
   if (options.clearDisplayTreeFirst && isStillCurrentProject(currentProjectId, normalizedProjectPath)) {
     useWikiStore.getState().setFileTree([], { syncPathIndex: false })
   }
@@ -65,7 +76,7 @@ export async function refreshProjectFileTree(
   if (refreshDisplayTree) {
     try {
       const shallowTree = await listDirectoryWithRetry(normalizedProjectPath, { maxDepth: 2 }, 3)
-      if (isStillCurrentProject(currentProjectId, normalizedProjectPath)) {
+      if (!useWikiStore.getState().windowHidden && isStillCurrentProject(currentProjectId, normalizedProjectPath)) {
         const currentTree = useWikiStore.getState().fileTree
         const displayTree = options.clearDisplayTreeFirst
           ? shallowTree
@@ -79,31 +90,33 @@ export async function refreshProjectFileTree(
 
   if (refreshPathIndex) {
     if (!isStillCurrentProject(currentProjectId, normalizedProjectPath)) return
-    // The full project scan hides dot-prefixed entries (`.git`,
-    // `.llm-wiki`, …), which is correct for most of the tree. But
-    // `raw/sources` may hold user-added dotfolders (`.claude`,
-    // `.codex`) whose files back real `sources:` references. Scan
-    // that subtree with `includeHidden` and merge it in so those
-    // sources resolve instead of rendering as "not found". The
-    // raw/sources scan is best-effort — a project without sources
-    // must still get a full index.
-    Promise.all([
-      listDirectoryWithRetry(normalizedProjectPath, undefined, 3),
-      listDirectoryWithRetry(
-        `${normalizedProjectPath}/raw/sources`,
-        { includeHidden: true },
-        3,
-      ).catch(() => [] as FileNode[]),
-    ])
-      .then(([fullTree, rawSourcesTree]) => {
-        if (!isStillCurrentProject(currentProjectId, normalizedProjectPath)) return
-        useWikiStore
-          .getState()
-          .setProjectPathIndexFromTree([...fullTree, ...filterRawSourceTree(rawSourcesTree)])
-      })
-      .catch((err) => {
-        console.error("Failed to refresh project path index:", err)
-      })
+    if (!useWikiStore.getState().windowHidden) {
+      // The full project scan hides dot-prefixed entries (`.git`,
+      // `.llm-wiki`, …), which is correct for most of the tree. But
+      // `raw/sources` may hold user-added dotfolders (`.claude`,
+      // `.codex`) whose files back real `sources:` references. Scan
+      // that subtree with `includeHidden` and merge it in so those
+      // sources resolve instead of rendering as "not found". The
+      // raw/sources scan is best-effort — a project without sources
+      // must still get a full index.
+      Promise.all([
+        listDirectoryWithRetry(normalizedProjectPath, undefined, 3),
+        listDirectoryWithRetry(
+          `${normalizedProjectPath}/raw/sources`,
+          { includeHidden: true },
+          3,
+        ).catch(() => [] as FileNode[]),
+      ])
+        .then(([fullTree, rawSourcesTree]) => {
+          if (useWikiStore.getState().windowHidden || !isStillCurrentProject(currentProjectId, normalizedProjectPath)) return
+          useWikiStore
+            .getState()
+            .setProjectPathIndexFromTree([...fullTree, ...filterRawSourceTree(rawSourcesTree)])
+        })
+        .catch((err) => {
+          console.error("Failed to refresh project path index:", err)
+        })
+    }
   }
 
   if (options.bumpDataVersion && isStillCurrentProject(currentProjectId, normalizedProjectPath)) {

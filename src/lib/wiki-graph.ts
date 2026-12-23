@@ -40,6 +40,11 @@ const MAX_CACHED_PROJECT_GRAPHS = 2
 const graphCache = new Map<string, { dataVersion: number; result: WikiGraphResult }>()
 const graphBuilds = new Map<string, Promise<WikiGraphResult>>()
 
+export function clearWikiGraphCache(): void {
+  graphCache.clear()
+  graphBuilds.clear()
+}
+
 async function analyzeCommunities(
   nodes: { id: string; label: string; linkCount: number }[],
   edges: GraphEdge[],
