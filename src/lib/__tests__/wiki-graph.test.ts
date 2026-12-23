@@ -153,4 +153,37 @@ describe("buildWikiGraph frontmatter extraction", () => {
     expect(mockListDirectory).toHaveBeenCalledTimes(2)
     expect(mockReadFile).toHaveBeenCalledTimes(2)
   })
+
+  it("does not repopulate the graph cache when clearWikiGraphCache runs mid-build", async () => {
+    const mod = await import("../wiki-graph")
+    mod.clearWikiGraphCache()
+    mockListDirectory.mockClear()
+    mockReadFile.mockClear()
+
+    let releaseFirstBuild: () => void = () => {}
+    let listCalls = 0
+    mockListDirectory.mockImplementation(async () => {
+      listCalls += 1
+      if (listCalls === 1) {
+        await new Promise<void>((resolve) => {
+          releaseFirstBuild = resolve
+        })
+      }
+      return [mdFile("race.md")]
+    })
+    mockReadFile.mockResolvedValue("# Race")
+
+    const inFlight = mod.buildWikiGraph("/race-project", 7)
+    // Simulate window hiding while the first graph build is still in flight.
+    await Promise.resolve()
+    mod.clearWikiGraphCache()
+    releaseFirstBuild()
+    await inFlight
+
+    // Because the cache was cleared mid-build, the stale result must not have
+    // been cached and a subsequent build must run fresh rather than reusing it.
+    const listCallsBeforeSecond = mockListDirectory.mock.calls.length
+    await mod.buildWikiGraph("/race-project", 7)
+    expect(mockListDirectory.mock.calls.length).toBeGreaterThan(listCallsBeforeSecond)
+  })
 })

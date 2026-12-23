@@ -12,6 +12,7 @@ const WikiEditor = lazy(() =>
 const FilePreview = lazy(() =>
   import("@/components/editor/file-preview").then((m) => ({ default: m.FilePreview }))
 )
+const pendingUnmountWrites = new Map<string, Promise<void>>()
 
 export function PreviewPanel() {
   const { t } = useTranslation()
@@ -57,9 +58,15 @@ export function PreviewPanel() {
       return
     }
 
-    readFile(selectedFile)
+    const pendingWrite = pendingUnmountWrites.get(selectedFile)
+    Promise.resolve(pendingWrite)
+      .catch(() => {})
+      .then(() => {
+        if (cancelled) return null
+        return readFile(selectedFile)
+      })
       .then((content) => {
-        if (cancelled) return
+        if (cancelled || content === null) return
         lastLoadedRef.current = content
         setFileContent(content)
       })
@@ -113,9 +120,16 @@ export function PreviewPanel() {
       const pending = pendingSaveRef.current
       if (pending) {
         pendingSaveRef.current = null
-        writeFile(pending.path, pending.markdown).catch((err) =>
-          console.error("Failed to flush pending save on unmount:", err),
-        )
+        const writeOp = writeFile(pending.path, pending.markdown)
+          .catch((err) => {
+            console.error("Failed to flush pending save on unmount:", err)
+          })
+          .finally(() => {
+            if (pendingUnmountWrites.get(pending.path) === writeOp) {
+              pendingUnmountWrites.delete(pending.path)
+            }
+          })
+        pendingUnmountWrites.set(pending.path, writeOp)
       }
     }
   }, [])

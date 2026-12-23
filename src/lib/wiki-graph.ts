@@ -39,8 +39,10 @@ const COMMUNITY_WORKER_THRESHOLD = 500
 const MAX_CACHED_PROJECT_GRAPHS = 2
 const graphCache = new Map<string, { dataVersion: number; result: WikiGraphResult }>()
 const graphBuilds = new Map<string, Promise<WikiGraphResult>>()
+let cacheEpoch = 0
 
 export function clearWikiGraphCache(): void {
+  cacheEpoch += 1
   graphCache.clear()
   graphBuilds.clear()
 }
@@ -185,15 +187,18 @@ export async function buildWikiGraph(
   const buildKey = `${normalizedProjectPath}\u0000${dataVersion ?? "uncached"}`
   const pending = graphBuilds.get(buildKey)
   if (pending) return pending
+  const epoch = cacheEpoch
   const build = buildWikiGraphUncached(normalizedProjectPath)
   graphBuilds.set(buildKey, build)
   let result: WikiGraphResult
   try {
     result = await build
   } finally {
-    graphBuilds.delete(buildKey)
+    if (graphBuilds.get(buildKey) === build) {
+      graphBuilds.delete(buildKey)
+    }
   }
-  if (dataVersion !== undefined) {
+  if (dataVersion !== undefined && epoch === cacheEpoch) {
     const cached = graphCache.get(normalizedProjectPath)
     // An older build may finish after a newer dataVersion. Never let it
     // replace the newer cached graph.

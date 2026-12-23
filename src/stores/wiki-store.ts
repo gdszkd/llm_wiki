@@ -507,6 +507,7 @@ interface WikiState {
   resetGraphUiState: () => void
   bumpDataVersion: () => void
   setWindowHidden: (hidden: boolean) => void
+  clearHiddenWindowCaches: () => void
 }
 
 export const useWikiStore = create<WikiState>((set) => ({
@@ -774,6 +775,13 @@ export const useWikiStore = create<WikiState>((set) => ({
   resetGraphUiState: () => set({ graphUiState: createDefaultGraphUiState() }),
   bumpDataVersion: () => set((state) => ({ dataVersion: state.dataVersion + 1 })),
   setWindowHidden: (windowHidden) => set({ windowHidden }),
+  clearHiddenWindowCaches: () =>
+    set({
+      fileTree: [],
+      projectPathIndex: buildProjectPathIndexFromTree([]),
+      fileContent: "",
+      previewContentPath: null,
+    }),
 }))
 
 export type { WikiState, LlmConfig, SearchApiConfig, EmbeddingConfig, MultimodalConfig, OutputLanguage, ProxyConfig, ScheduledImportConfig, SourceWatchConfig, ApiConfig }

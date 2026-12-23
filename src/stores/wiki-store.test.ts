@@ -259,4 +259,22 @@ describe("wiki preview store actions", () => {
     expect(reset.nodeScale).toBe(1)
     expect(reset.graphSpacingDraft).toBe(1)
   })
+
+  it("clears previewContentPath alongside fileContent when releasing hidden-window caches", () => {
+    useWikiStore.getState().setFileTree([
+      { name: "page.md", path: "/project/wiki/page.md", is_dir: false },
+    ])
+    useWikiStore.getState().openFileInPreview("/project/wiki/page.md", "# Loaded from search")
+
+    useWikiStore.getState().clearHiddenWindowCaches()
+
+    const state = useWikiStore.getState()
+    expect(state.fileTree).toEqual([])
+    expect(state.projectPathIndex.byPath.size).toBe(0)
+    expect(state.selectedFile).toBe("/project/wiki/page.md")
+    expect(state.fileContent).toBe("")
+    // Must be null so remounting PreviewPanel reloads the file from disk
+    // instead of treating the cleared empty string as preloaded content.
+    expect(state.previewContentPath).toBeNull()
+  })
 })

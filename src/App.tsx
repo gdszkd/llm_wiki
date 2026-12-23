@@ -160,8 +160,7 @@ function App() {
       const store = useWikiStore.getState()
       store.setWindowHidden(!visible)
       if (!visible) {
-        store.setFileTree([])
-        store.setFileContent("")
+        store.clearHiddenWindowCaches()
         void import("@/lib/graph-relevance")
           .then((mod) => mod.clearGraphCache())
           .catch(() => {})
