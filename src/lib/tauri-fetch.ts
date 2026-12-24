@@ -97,11 +97,7 @@ async function openTauriHttpRequest(
     throw new Error(ERROR_REQUEST_CANCELLED)
   }
 
-  const headers = init?.headers
-    ? init.headers instanceof Headers
-      ? new Headers(init.headers)
-      : new Headers(init.headers)
-    : new Headers()
+  const headers = init?.headers ? new Headers(init.headers) : new Headers()
 
   const req = new Request(input, requestInit)
   const buffer = await req.arrayBuffer()
@@ -219,6 +215,11 @@ export function createTauriPluginFetch(
       void Promise.resolve(
         invokeFn("plugin:http|fetch_cancel_body", { rid: responseRid }),
       ).catch(() => {})
+    }
+
+    if (signal?.aborted) {
+      dropBodyOnce()
+      throw new Error(ERROR_REQUEST_CANCELLED)
     }
 
     let body: ReadableStream<Uint8Array> | null

@@ -1750,7 +1750,8 @@ function contentMatchesTargetLanguage(content: string, target: string): boolean 
 }
 
 function isLogPath(relativePath: string): boolean {
-  return relativePath === "wiki/log.md" || relativePath.endsWith("/log.md")
+  const normalized = relativePath.replace(/\\/g, "/").toLowerCase()
+  return normalized === "wiki/log.md" || normalized.endsWith("/log.md")
 }
 
 function isListingPath(relativePath: string): boolean {

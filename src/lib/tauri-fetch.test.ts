@@ -255,4 +255,40 @@ describe("createTauriPluginFetch — abort listener & stream lifecycle cleanup",
     expect(removeSpy).toHaveBeenCalledTimes(1)
     expect(calls).toContain("plugin:http|fetch_cancel_body")
   })
+
+  it("drops the Rust body and rejects when aborted while fetch_send is resolving", async () => {
+    const calls: string[] = []
+    const controller = new AbortController()
+    const invokeFn = vi.fn(async (cmd: string) => {
+      calls.push(cmd)
+      if (cmd === "plugin:http|fetch") return 41
+      if (cmd === "plugin:http|fetch_send") {
+        // Simulate abort arriving right as fetch_send resolves with a 204 response.
+        controller.abort()
+        return {
+          status: 204,
+          statusText: "No Content",
+          url: "http://127.0.0.1:3425/ok",
+          headers: [],
+          rid: 42,
+        }
+      }
+      return undefined
+    })
+
+    const addSpy = vi.spyOn(controller.signal, "addEventListener")
+    const removeSpy = vi.spyOn(controller.signal, "removeEventListener")
+
+    const tauriFetch = createTauriPluginFetch(invokeFn as never)
+    await expect(
+      tauriFetch("http://127.0.0.1:3425/ok", {
+        method: "GET",
+        signal: controller.signal,
+      }),
+    ).rejects.toThrow("Request cancelled")
+
+    expect(addSpy).toHaveBeenCalledTimes(1)
+    expect(removeSpy).toHaveBeenCalledTimes(1)
+    expect(calls).toContain("plugin:http|fetch_cancel_body")
+  })
 })
