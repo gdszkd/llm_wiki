@@ -3668,7 +3668,12 @@ async function injectImagesIntoSourceSummary(
     // indexes whatever's in the wiki page, so without this, search
     // by image content (e.g. "find the chart with revenue data")
     // never matches because alt text was empty.
-    const captionsBySha = await loadCaptionCache(pp, outputLanguage)
+    const requestedImageShas = savedImages
+      .map((img) => img.sha256)
+      .filter((sha): sha is string => Boolean(sha))
+    const captionsBySha = requestedImageShas.length > 0
+      ? await loadCaptionCache(pp, outputLanguage, requestedImageShas)
+      : new Map<string, string>()
     const newSection = buildImageMarkdownSection(
       savedImages.map((img) => ({
         ...img,

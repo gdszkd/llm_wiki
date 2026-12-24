@@ -37,6 +37,7 @@
  * restarts — no migration story needed when the embedding-side
  * schema changes. If we ever cache 100k+ images we'll revisit.
  */
+import { invoke } from "@tauri-apps/api/core"
 import { writeFile, readFile, createDirectory, fileExists, readFileAsBase64 } from "@/commands/fs"
 import { captionImage } from "@/lib/vision-caption"
 import type { LlmConfig } from "@/stores/wiki-store"
@@ -52,9 +53,23 @@ interface CaptionEntry {
   outputLanguage?: string
 }
 
+interface CaptionCachePutEntry {
+  cacheKey: string
+  imageHash: string
+  outputLanguage?: string
+  caption: string
+  mimeType: string
+  model: string
+  capturedAt: string
+}
+
 type CaptionCache = Record<string, CaptionEntry>
 
 const CACHE_REL_PATH = ".llm-wiki/image-caption-cache.json"
+
+function isTauriCaptionCacheRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window
+}
 
 /**
  * Compute SHA-256 of a base64 string by decoding to bytes first
@@ -86,14 +101,37 @@ async function sha256OfBase64(b64: string): Promise<string> {
 export async function loadCaptionCache(
   projectPath: string,
   outputLanguage?: string,
+  imageHashes?: string[],
 ): Promise<Map<string, string>> {
+  if (imageHashes) {
+    const uniqueHashes = Array.from(new Set(imageHashes.filter(Boolean)))
+    if (uniqueHashes.length === 0) return new Map<string, string>()
+    if (isTauriCaptionCacheRuntime()) {
+      try {
+        const rows = await invoke<Record<string, string>>("caption_cache_get_by_hashes", {
+          projectPath: normalizePath(projectPath),
+          hashes: uniqueHashes,
+          outputLanguage: outputLanguage ?? null,
+        })
+        return new Map(Object.entries(rows))
+      } catch (err) {
+        console.warn(
+          "[caption-cache] SQLite hash lookup failed, falling back to JSON cache:",
+          err instanceof Error ? err.message : err,
+        )
+      }
+    }
+  }
+
   const cache = await readCache(projectPath)
   const out = new Map<string, string>()
   const selectedAt = new Map<string, number>()
+  const hashFilter = imageHashes ? new Set(imageHashes.filter(Boolean)) : null
   const language = normalizeCaptionLanguage(outputLanguage)
   for (const [key, entry] of Object.entries(cache)) {
     const hash = entry.imageHash ?? (/^[a-f0-9]{64}$/i.test(key) ? key : null)
     if (!hash) continue
+    if (hashFilter && !hashFilter.has(hash)) continue
     const entryLanguage = normalizeCaptionLanguage(entry.outputLanguage)
     if (language && entryLanguage !== language) continue
     if (!language) {
@@ -453,11 +491,40 @@ export async function captionMarkdownImages(
     }
   }
 
-  const cache = await readCache(projectPath)
+  const useSqliteCache = isTauriCaptionCacheRuntime()
+  const normalizedProjectPath = normalizePath(projectPath)
+  const cache: CaptionCache | null = useSqliteCache ? null : await readCache(projectPath)
+  const batchSqliteCache = useSqliteCache ? new Map<string, string>() : null
+  const freshSqliteEntries: CaptionCachePutEntry[] = []
   let freshCaptions = 0
   let cachedCaptions = 0
   let failed = 0
   const captionByUrl = new Map<string, string>()
+
+  async function lookupCachedCaption(cacheKey: string): Promise<string | undefined> {
+    if (useSqliteCache) {
+      const inBatch = batchSqliteCache!.get(cacheKey)
+      if (inBatch !== undefined) return inBatch
+      try {
+        const rows = await invoke<Record<string, string>>("caption_cache_get_by_keys", {
+          projectPath: normalizedProjectPath,
+          keys: [cacheKey],
+        })
+        const hit = rows[cacheKey]
+        if (hit !== undefined) {
+          batchSqliteCache!.set(cacheKey, hit)
+          return hit
+        }
+      } catch (err) {
+        console.warn(
+          "[caption-cache] SQLite key lookup failed:",
+          err instanceof Error ? err.message : err,
+        )
+      }
+      return undefined
+    }
+    return cache?.[cacheKey]?.caption
+  }
 
   // De-dupe target refs by URL up front. Two refs to the same URL
   // (inline + safety-net section) should share one caption call —
@@ -517,9 +584,9 @@ export async function captionMarkdownImages(
 
     const hash = await sha256OfBase64(bytes.base64)
     const cacheKey = captionCacheKey(hash, options?.outputLanguage)
-    const hit = cache[cacheKey]
-    if (hit) {
-      captionByUrl.set(ref.url, hit.caption)
+    const hitCaption = await lookupCachedCaption(cacheKey)
+    if (hitCaption !== undefined) {
+      captionByUrl.set(ref.url, hitCaption)
       cachedCaptions++
       return
     }
@@ -542,15 +609,28 @@ export async function captionMarkdownImages(
           outputLanguage: options?.outputLanguage,
         },
       )
-      cache[cacheKey] = {
-        caption,
-        mimeType: bytes.mimeType,
-        model: llmConfig.model,
-        capturedAt: new Date().toISOString(),
-        imageHash: hash,
-        ...(normalizeCaptionLanguage(options?.outputLanguage)
-          ? { outputLanguage: options?.outputLanguage?.trim() }
-          : {}),
+      const capturedAt = new Date().toISOString()
+      const normalizedLang = normalizeCaptionLanguage(options?.outputLanguage)
+      if (useSqliteCache) {
+        batchSqliteCache!.set(cacheKey, caption)
+        freshSqliteEntries.push({
+          cacheKey,
+          imageHash: hash,
+          ...(normalizedLang ? { outputLanguage: options?.outputLanguage?.trim() } : {}),
+          caption,
+          mimeType: bytes.mimeType,
+          model: llmConfig.model,
+          capturedAt,
+        })
+      } else if (cache) {
+        cache[cacheKey] = {
+          caption,
+          mimeType: bytes.mimeType,
+          model: llmConfig.model,
+          capturedAt,
+          imageHash: hash,
+          ...(normalizedLang ? { outputLanguage: options?.outputLanguage?.trim() } : {}),
+        }
       }
       captionByUrl.set(ref.url, caption)
       freshCaptions++
@@ -587,7 +667,14 @@ export async function captionMarkdownImages(
   // one write at the end is the right trade.
   if (freshCaptions > 0) {
     try {
-      await writeCache(projectPath, cache)
+      if (useSqliteCache) {
+        await invoke("caption_cache_put_many", {
+          projectPath: normalizedProjectPath,
+          entries: freshSqliteEntries,
+        })
+      } else if (cache) {
+        await writeCache(projectPath, cache)
+      }
     } catch (err) {
       console.warn(
         `[caption-pipeline] failed to persist cache:`,

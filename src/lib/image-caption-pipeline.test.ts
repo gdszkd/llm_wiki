@@ -5,7 +5,7 @@
  */
 import { describe, it, expect, vi, beforeEach } from "vitest"
 
-const { mockCaption, mockReadBase64, mockReadFile, mockWriteFile, mockFileExists, mockCreateDir } =
+const { mockCaption, mockReadBase64, mockReadFile, mockWriteFile, mockFileExists, mockCreateDir, mockInvoke } =
   vi.hoisted(() => ({
     mockCaption: vi.fn(),
     mockReadBase64: vi.fn(),
@@ -13,7 +13,12 @@ const { mockCaption, mockReadBase64, mockReadFile, mockWriteFile, mockFileExists
     mockWriteFile: vi.fn(),
     mockFileExists: vi.fn(),
     mockCreateDir: vi.fn(),
+    mockInvoke: vi.fn(),
   }))
+
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: (cmd: string, args?: unknown) => mockInvoke(cmd, args),
+}))
 
 vi.mock("@/lib/vision-caption", () => ({
   captionImage: mockCaption,
@@ -52,6 +57,7 @@ beforeEach(() => {
   mockWriteFile.mockReset()
   mockFileExists.mockReset()
   mockCreateDir.mockReset()
+  mockInvoke.mockReset()
   // Default: no cache file present, no images to read.
   mockFileExists.mockResolvedValue(false)
   mockCreateDir.mockResolvedValue(undefined)
@@ -570,5 +576,74 @@ describe("loadCaptionCache", () => {
     const captions = await loadCaptionCache("/proj")
 
     expect(captions.get(knownHash)).toBe("neue Beschreibung")
+  })
+
+  it("uses Rust SQLite IPC on Tauri runtime without reading or writing image-caption-cache.json", async () => {
+    const g = globalThis as unknown as { window?: Record<string, unknown> }
+    const prevWindow = g.window
+    g.window = { ...(prevWindow ?? {}), __TAURI_INTERNALS__: {} }
+    try {
+      const knownHash = await __test.sha256OfBase64("AAAA")
+      const chineseKey = __test.captionCacheKey(knownHash, "Chinese")
+      mockInvoke.mockImplementation(async (cmd: string) => {
+        if (cmd === "caption_cache_get_by_hashes") {
+          return { [knownHash]: "来自SQLite的中文图注" }
+        }
+        if (cmd === "caption_cache_get_by_keys") {
+          return {}
+        }
+        if (cmd === "caption_cache_put_many") {
+          return 1
+        }
+        return undefined
+      })
+
+      const loaded = await loadCaptionCache("/proj", "Chinese", [knownHash])
+      expect(loaded.get(knownHash)).toBe("来自SQLite的中文图注")
+      expect(mockInvoke).toHaveBeenCalledWith("caption_cache_get_by_hashes", {
+        projectPath: "/proj",
+        hashes: [knownHash],
+        outputLanguage: "Chinese",
+      })
+      expect(mockReadFile).not.toHaveBeenCalled()
+
+      mockReadBase64.mockResolvedValue({ base64: "AAAA", mimeType: "image/png" })
+      mockCaption.mockResolvedValue("新生成的图注")
+
+      const result = await captionMarkdownImages(
+        "/proj",
+        "Intro ![](media/doc/img-1.png) Outro",
+        cfg,
+        { outputLanguage: "Chinese" },
+      )
+
+      expect(result.freshCaptions).toBe(1)
+      expect(result.enrichedMarkdown).toContain("![新生成的图注](media/doc/img-1.png)")
+      expect(mockInvoke).toHaveBeenCalledWith("caption_cache_get_by_keys", {
+        projectPath: "/proj",
+        keys: [chineseKey],
+      })
+      expect(mockInvoke).toHaveBeenCalledWith("caption_cache_put_many", {
+        projectPath: "/proj",
+        entries: [
+          expect.objectContaining({
+            cacheKey: chineseKey,
+            imageHash: knownHash,
+            outputLanguage: "Chinese",
+            caption: "新生成的图注",
+            mimeType: "image/png",
+            model: "vl-test",
+          }),
+        ],
+      })
+      expect(mockReadFile).not.toHaveBeenCalled()
+      expect(mockWriteFile).not.toHaveBeenCalled()
+    } finally {
+      if (prevWindow === undefined) {
+        delete g.window
+      } else {
+        g.window = prevWindow
+      }
+    }
   })
 })
