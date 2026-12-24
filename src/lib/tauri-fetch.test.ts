@@ -13,8 +13,13 @@
  * fallback doesn't regress silently (you'd only notice via a vitest
  * run crash with "window is not defined").
  */
-import { describe, it, expect } from "vitest"
-import { getHttpFetch, isFetchNetworkError, withProxyTlsSettings } from "./tauri-fetch"
+import { describe, it, expect, vi } from "vitest"
+import {
+  createTauriPluginFetch,
+  getHttpFetch,
+  isFetchNetworkError,
+  withProxyTlsSettings,
+} from "./tauri-fetch"
 
 describe("withProxyTlsSettings", () => {
   it("enables invalid-certificate acceptance only for an active proxy", () => {
@@ -127,5 +132,127 @@ describe("isFetchNetworkError", () => {
   it("matches generic 'network error' substring for less-common backends", () => {
     const err = new Error("there was a network error while connecting")
     expect(isFetchNetworkError(err)).toBe(true)
+  })
+})
+
+describe("createTauriPluginFetch — abort listener & stream lifecycle cleanup", () => {
+  it("detaches all AbortSignal listeners once a streaming response finishes (EOF)", async () => {
+    const calls: string[] = []
+    let readCount = 0
+    const invokeFn = vi.fn(async (cmd: string) => {
+      calls.push(cmd)
+      if (cmd === "plugin:http|fetch") return 101
+      if (cmd === "plugin:http|fetch_send") {
+        return {
+          status: 200,
+          statusText: "OK",
+          url: "http://127.0.0.1:3425/v1/chat/completions",
+          headers: [["content-type", "text/event-stream"]],
+          rid: 202,
+        }
+      }
+      if (cmd === "plugin:http|fetch_read_body") {
+        readCount += 1
+        if (readCount === 1) {
+          return new Uint8Array([104, 105, 0]) // "hi" + continue(0)
+        }
+        return new Uint8Array([1]) // EOF(1)
+      }
+      return undefined
+    })
+
+    const controller = new AbortController()
+    const addSpy = vi.spyOn(controller.signal, "addEventListener")
+    const removeSpy = vi.spyOn(controller.signal, "removeEventListener")
+
+    const tauriFetch = createTauriPluginFetch(invokeFn as never)
+    const res = await tauriFetch("http://127.0.0.1:3425/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ hello: "world" }),
+      signal: controller.signal,
+    })
+
+    expect(await res.text()).toBe("hi")
+    expect(addSpy).toHaveBeenCalledTimes(2)
+    expect(removeSpy).toHaveBeenCalledTimes(2)
+
+    // Aborting later must NOT send stale fetch_cancel or fetch_cancel_body IPCs.
+    controller.abort()
+    expect(calls).not.toContain("plugin:http|fetch_cancel")
+    expect(calls).not.toContain("plugin:http|fetch_cancel_body")
+  })
+
+  it("detaches listeners and drops the Rust body once on reader.cancel()", async () => {
+    const calls: string[] = []
+    const invokeFn = vi.fn(async (cmd: string) => {
+      calls.push(cmd)
+      if (cmd === "plugin:http|fetch") return 11
+      if (cmd === "plugin:http|fetch_send") {
+        return {
+          status: 200,
+          statusText: "OK",
+          url: "http://127.0.0.1:3425/v1/chat/completions",
+          headers: [],
+          rid: 22,
+        }
+      }
+      if (cmd === "plugin:http|fetch_read_body") {
+        return new Uint8Array([65, 0])
+      }
+      return undefined
+    })
+
+    const controller = new AbortController()
+    const addSpy = vi.spyOn(controller.signal, "addEventListener")
+    const removeSpy = vi.spyOn(controller.signal, "removeEventListener")
+
+    const tauriFetch = createTauriPluginFetch(invokeFn as never)
+    const res = await tauriFetch("http://127.0.0.1:3425/v1/chat/completions", {
+      method: "POST",
+      body: "{}",
+      signal: controller.signal,
+    })
+    const reader = res.body!.getReader()
+    await reader.read()
+    await reader.cancel()
+    reader.releaseLock()
+
+    expect(addSpy).toHaveBeenCalledTimes(2)
+    expect(removeSpy).toHaveBeenCalledTimes(2)
+    expect(calls.filter((c) => c === "plugin:http|fetch_cancel_body")).toHaveLength(1)
+  })
+
+  it("drops null-body (204) Rust handles immediately without leaking listeners", async () => {
+    const calls: string[] = []
+    const invokeFn = vi.fn(async (cmd: string) => {
+      calls.push(cmd)
+      if (cmd === "plugin:http|fetch") return 31
+      if (cmd === "plugin:http|fetch_send") {
+        return {
+          status: 204,
+          statusText: "No Content",
+          url: "http://127.0.0.1:3425/ok",
+          headers: [],
+          rid: 32,
+        }
+      }
+      return undefined
+    })
+
+    const controller = new AbortController()
+    const addSpy = vi.spyOn(controller.signal, "addEventListener")
+    const removeSpy = vi.spyOn(controller.signal, "removeEventListener")
+
+    const tauriFetch = createTauriPluginFetch(invokeFn as never)
+    const res = await tauriFetch("http://127.0.0.1:3425/ok", {
+      method: "GET",
+      signal: controller.signal,
+    })
+
+    expect(res.status).toBe(204)
+    expect(res.body).toBeNull()
+    expect(addSpy).toHaveBeenCalledTimes(1)
+    expect(removeSpy).toHaveBeenCalledTimes(1)
+    expect(calls).toContain("plugin:http|fetch_cancel_body")
   })
 })

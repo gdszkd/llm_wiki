@@ -1505,6 +1505,15 @@ async function autoIngestImpl(
     }
   }
 
+  if (unrecoveredTruncatedPaths.length > 0) {
+    const writtenPathKeys = new Set(
+      writtenPaths.map((path) => normalizePath(path).toLowerCase()),
+    )
+    unrecoveredTruncatedPaths = unrecoveredTruncatedPaths.filter(
+      (path) => !writtenPathKeys.has(normalizePath(path).toLowerCase()),
+    )
+  }
+
   // Surface parser / writer warnings to the activity panel so users
   // don't have to open devtools to find out a block was dropped.
   // Keeping the base "Writing files..." detail on top and appending the
@@ -2412,6 +2421,13 @@ async function writeFileBlocks(
   }
 
   const repairableTruncatedPaths = truncatedPaths.filter((path) => {
+    const normalized = normalizePath(path)
+    // Application-managed aggregate files (index/overview) and append-only
+    // wiki/log.md are maintained deterministically by autoIngest; an unclosed
+    // model block for them must not trigger an LLM repair turn or fail ingest.
+    if (isAppManagedAggregatePath(normalized) || isLogPath(normalized)) {
+      return false
+    }
     const warning = sourceSummaryBlockWarning(path, sourceSummaryPath, summaryWritten)
     if (warning) warnings.push(warning)
     return !warning

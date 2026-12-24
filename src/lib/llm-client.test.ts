@@ -563,4 +563,49 @@ describe("streamChat — mid-stream abort mapping", () => {
       expect(onError).not.toHaveBeenCalled()
     }
   })
+
+  it("clears the backstop timeout and detaches parent AbortSignal listener after a normal stream", async () => {
+    let capturedSignal: AbortSignal | undefined
+    mockHttpFetch.mockImplementationOnce(async (_url: string, init?: RequestInit) => {
+      capturedSignal = init?.signal ?? undefined
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(
+            'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n' +
+            "data: [DONE]\n\n",
+          ))
+          controller.close()
+        },
+      })
+      return new Response(body, {
+        status: 200,
+        headers: { "Content-Type": "text/event-stream" },
+      })
+    })
+
+    const parent = new AbortController()
+    const addSpy = vi.spyOn(parent.signal, "addEventListener")
+    const removeSpy = vi.spyOn(parent.signal, "removeEventListener")
+    const onDone = vi.fn()
+    const onError = vi.fn()
+
+    await streamChat(
+      cfg,
+      [{ role: "user", content: "hi" }],
+      { onToken: vi.fn(), onDone, onError },
+      parent.signal,
+      {},
+    )
+
+    expect(onDone).toHaveBeenCalledTimes(1)
+    expect(onError).not.toHaveBeenCalled()
+    expect(addSpy).toHaveBeenCalledTimes(1)
+    expect(removeSpy).toHaveBeenCalledTimes(1)
+    expect(capturedSignal).toBeDefined()
+    expect(capturedSignal?.aborted).toBe(false)
+
+    // Advancing past the 30-min timeout must NOT retroactively abort the completed request's signal.
+    await vi.advanceTimersByTimeAsync(31 * 60 * 1000)
+    expect(capturedSignal?.aborted).toBe(false)
+  })
 })

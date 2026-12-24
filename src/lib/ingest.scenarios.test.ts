@@ -524,4 +524,68 @@ describe("ingest scenarios (fixture-driven)", () => {
       detail: "Ingest cancelled",
     })
   })
+
+  it("succeeds via deterministic log fallback when a model's wiki/log.md block is unclosed", async () => {
+    ctx = { tmp: await createTempProject("ingest-truncated-log") }
+    const projectPath = ctx.tmp.path
+
+    await writeFileRaw(`${projectPath}/schema.md`, "")
+    await writeFileRaw(`${projectPath}/purpose.md`, "")
+    await writeFileRaw(`${projectPath}/wiki/index.md`, "# Index\n")
+    await writeFileRaw(`${projectPath}/wiki/overview.md`, "# Overview\n")
+    await writeFileRaw(`${projectPath}/wiki/log.md`, "# Wiki Log\n")
+    await writeFileRaw(`${projectPath}/raw/sources/sw3569h.md`, "SW3569H schematic details")
+
+    useWikiStore.setState({
+      project: {
+        name: "t",
+        path: projectPath,
+        createdAt: 0,
+        purposeText: "",
+        fileTree: [],
+      } as unknown as ReturnType<typeof useWikiStore.getState>["project"],
+    })
+    useWikiStore.getState().setLlmConfig({
+      provider: "openai",
+      apiKey: "test-key",
+      model: "gpt-4",
+      ollamaUrl: "",
+      customEndpoint: "",
+      maxContextSize: 128000,
+    })
+
+    // Only 2 LLM turns (analysis + generation); NO repair turn should be needed
+    // when only wiki/log.md is unclosed before EOF.
+    pendingResponses = [
+      "analysis for SW3569H",
+      [
+        "---FILE: wiki/sources/sw3569h.md---",
+        "---",
+        "type: source",
+        "title: SW3569H Schematic",
+        'sources: ["sw3569h.md"]',
+        "tags: []",
+        "related: []",
+        "---",
+        "",
+        "# SW3569H Schematic",
+        "---END FILE---",
+        "",
+        "---FILE: wiki/log.md---",
+        "## [2026-12-24] ingest | SW3569H",
+        // Missing ---END FILE---
+      ].join("\n"),
+    ]
+
+    const written = await autoIngest(
+      projectPath,
+      `${projectPath}/raw/sources/sw3569h.md`,
+      useWikiStore.getState().llmConfig,
+    )
+
+    expect(written).toContain("wiki/sources/sw3569h.md")
+    expect(written).toContain("wiki/log.md")
+    const logContent = await readFileRaw(`${projectPath}/wiki/log.md`)
+    expect(logContent).toContain("ingest | sw3569h.md")
+  })
 })
