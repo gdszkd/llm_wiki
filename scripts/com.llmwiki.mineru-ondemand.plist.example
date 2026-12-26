@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.llmwiki.mineru-ondemand</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string>
+    <!-- Replace /Users/Ken/AGY/llm-wiki with your actual repo path on Mac mini -->
+    <string>/Users/Ken/AGY/llm-wiki/scripts/mineru_ondemand_proxy.py</string>
+    <!-- Use 0.0.0.0 if other LAN devices also call MinerU directly; use 127.0.0.1 for local-only -->
+    <string>--listen-host</string>
+    <string>0.0.0.0</string>
+    <string>--listen-port</string>
+    <string>8000</string>
+    <string>--backend-host</string>
+    <string>127.0.0.1</string>
+    <string>--backend-port</string>
+    <string>8001</string>
+    <string>--mineru-bin</string>
+    <string>/Users/Ken/.local/bin/mineru-kit</string>
+    <string>--tier</string>
+    <string>advanced</string>
+    <string>--concurrency</string>
+    <string>1</string>
+    <string>--vlm-max-concurrency</string>
+    <string>2</string>
+    <string>--retention-seconds</string>
+    <string>600</string>
+    <string>--mps-high-watermark</string>
+    <string>0.5</string>
+    <string>--mps-low-watermark</string>
+    <string>0.3</string>
+    <string>--idle-timeout</string>
+    <string>600</string>
+  </array>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/Users/Ken/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    <key>PYTHONUNBUFFERED</key>
+    <string>1</string>
+  </dict>
+
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+
+  <key>StandardOutPath</key>
+  <string>/Users/Ken/Library/Logs/mineru-ondemand-proxy.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/Ken/Library/Logs/mineru-ondemand-proxy.log</string>
+</dict>
+</plist>
