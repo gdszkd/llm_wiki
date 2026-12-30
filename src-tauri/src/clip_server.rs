@@ -53,6 +53,13 @@ pub fn all_projects() -> Vec<(String, String)> {
         .unwrap_or_default()
 }
 
+pub fn has_pending_clips() -> bool {
+    PENDING_CLIPS
+        .lock()
+        .map(|guard| !guard.is_empty())
+        .unwrap_or(false)
+}
+
 pub fn start_clip_server(app: AppHandle) {
     thread::spawn(move || {
         let mut restart_count: u32 = 0;
@@ -278,6 +285,7 @@ pub fn start_clip_server(app: AppHandle) {
 
                         let result = handle_clip(&body);
                         let status = if result.contains(r#""ok":true"#) {
+                            crate::webview_lifecycle::wake_background_webview(&app, "web-clip");
                             200
                         } else {
                             500

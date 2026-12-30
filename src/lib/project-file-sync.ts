@@ -91,6 +91,10 @@ function isTauriFileSyncRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window
 }
 
+export function isProjectFileSyncBusy(): boolean {
+  return pendingChangeTasks.size > 0 || refreshTimer !== null || allProjectsScanning
+}
+
 export async function startProjectFileSync(
   project: WikiProject,
   sourceWatchConfig?: SourceWatchConfig,

@@ -12,7 +12,7 @@ use md5::{Digest, Md5};
 use notify::event::{AccessKind, AccessMode, EventKind};
 use notify::{Config, Event, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use walkdir::WalkDir;
 
 use crate::panic_guard::run_guarded;
@@ -20,7 +20,7 @@ use crate::panic_guard::run_guarded;
 const SNAPSHOT_FILE: &str = ".llm-wiki/file-snapshot.json";
 const QUEUE_FILE: &str = ".llm-wiki/file-change-queue.json";
 const EVENT_QUEUE_UPDATED: &str = "file-sync://queue-updated";
-const EVENT_CHANGED: &str = "file-sync://changed";
+pub(crate) const EVENT_CHANGED: &str = "file-sync://changed";
 const MAX_HASH_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_RETRY_COUNT: u32 = 3;
 const APP_WRITE_IGNORE_MS: i64 = 4_000;
@@ -112,20 +112,20 @@ pub enum FileChangeStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileChangeTask {
-    id: String,
-    project_id: String,
-    path: String,
-    kind: FileChangeKind,
-    status: FileChangeStatus,
-    hash_before: Option<String>,
-    hash_after: Option<String>,
-    size: Option<u64>,
-    mtime_ms: Option<i64>,
-    created_at: i64,
-    updated_at: i64,
-    retry_count: u32,
-    error: Option<String>,
-    needs_rerun: bool,
+    pub(crate) id: String,
+    pub(crate) project_id: String,
+    pub(crate) path: String,
+    pub(crate) kind: FileChangeKind,
+    pub(crate) status: FileChangeStatus,
+    pub(crate) hash_before: Option<String>,
+    pub(crate) hash_after: Option<String>,
+    pub(crate) size: Option<u64>,
+    pub(crate) mtime_ms: Option<i64>,
+    pub(crate) created_at: i64,
+    pub(crate) updated_at: i64,
+    pub(crate) retry_count: u32,
+    pub(crate) error: Option<String>,
+    pub(crate) needs_rerun: bool,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -212,9 +212,9 @@ fn normalize_source_watch_config(config: Option<SourceWatchConfig>) -> SourceWat
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct FileSyncPayload {
-    project_id: String,
-    tasks: Vec<FileChangeTask>,
+pub(crate) struct FileSyncPayload {
+    pub(crate) project_id: String,
+    pub(crate) tasks: Vec<FileChangeTask>,
 }
 
 #[tauri::command]
@@ -1356,6 +1356,9 @@ fn merge_kind(existing: &FileChangeKind, incoming: &FileChangeKind) -> FileChang
 }
 
 fn emit_queue(app: &AppHandle, project_id: &str, queue: &FileChangeQueue) {
+    if app.get_webview_window("main").is_none() {
+        return;
+    }
     let payload = FileSyncPayload {
         project_id: project_id.to_string(),
         tasks: queue.tasks.clone(),
@@ -1371,7 +1374,7 @@ fn emit_changed_batch(app: &AppHandle, project_id: &str, tasks: Vec<FileChangeTa
         project_id: project_id.to_string(),
         tasks,
     };
-    let _ = app.emit(EVENT_CHANGED, payload);
+    crate::webview_lifecycle::dispatch_or_buffer_file_sync(app, payload);
 }
 
 fn ensure_sync_dir(root: &Path) -> Result<(), String> {

@@ -14,6 +14,7 @@ import { getLastProject, getRecentProjects, saveLastProject, loadLlmConfig, load
 import { loadReviewItems, loadLintItems, loadChatHistory, loadChatPreferences } from "@/lib/persist"
 import { setupAutoSave } from "@/lib/auto-save"
 import { startClipWatcher } from "@/lib/clip-watcher"
+import { startBackgroundActivityReporter } from "@/lib/background-activity"
 import { DEFAULT_SOURCE_WATCH_CONFIG } from "@/lib/source-watch-config"
 import { useGlobalShortcut } from "@/hooks/use-global-shortcut"
 import { AppLayout } from "@/components/layout/app-layout"
@@ -139,10 +140,11 @@ function App() {
     }
   }
 
-  // Set up auto-save and clip watcher once on mount
+  // Set up auto-save, clip watcher, and background activity reporting once on mount
   useEffect(() => {
     setupAutoSave()
     startClipWatcher()
+    return startBackgroundActivityReporter()
   }, [])
 
   // Unmount heavy UI trees (file tree DOM, graph/PDF/Mermaid views) and release
@@ -456,6 +458,12 @@ function App() {
         if (savedLang) {
           await i18n.changeLanguage(savedLang)
         }
+        try {
+          const visible = await invoke<boolean>("get_window_visibility")
+          useWikiStore.getState().setWindowHidden(!visible)
+        } catch {
+          // Non-Tauri environments (e.g. browser preview / tests)
+        }
         const lastProject = await getLastProject()
         if (lastProject) {
           try {
@@ -463,7 +471,10 @@ function App() {
             await handleProjectOpened(proj)
           } catch {
             // Last project no longer valid
+            void invoke("webview_mark_ready").catch(() => {})
           }
+        } else {
+          void invoke("webview_mark_ready").catch(() => {})
         }
       } catch {
         // ignore init errors
@@ -588,7 +599,11 @@ function App() {
         } else {
           stopAllProjectFileSync()
         }
-      }).catch((err) => console.error("Failed to configure project file sync:", err))
+        void invoke("webview_mark_ready").catch(() => {})
+      }).catch((err) => {
+        console.error("Failed to configure project file sync:", err)
+        void invoke("webview_mark_ready").catch(() => {})
+      })
       // Notify local clip server of the current project + all recent projects
       fetch("http://127.0.0.1:19827/project", {
         method: "POST",

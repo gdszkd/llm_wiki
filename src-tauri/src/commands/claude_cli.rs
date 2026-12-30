@@ -40,6 +40,15 @@ pub struct ClaudeCliState {
     children: Arc<Mutex<HashMap<String, Child>>>,
 }
 
+impl ClaudeCliState {
+    pub fn has_active(&self) -> bool {
+        self.children
+            .try_lock()
+            .map(|children| !children.is_empty())
+            .unwrap_or(true)
+    }
+}
+
 #[derive(Serialize)]
 pub struct DetectResult {
     installed: bool,

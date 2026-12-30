@@ -3259,6 +3259,22 @@ fn invalidate_graph_cache(project_path: &str) {
     }
 }
 
+pub(crate) fn evict_expired_graph_caches() {
+    if let Some(cache) = GRAPH_CACHE.get() {
+        if let Ok(mut cache) = cache.lock() {
+            cache.retain(|_, entry| entry.loaded_at.elapsed() < GRAPH_CACHE_TTL);
+        }
+    }
+}
+
+pub(crate) fn clear_all_graph_caches() {
+    if let Some(cache) = GRAPH_CACHE.get() {
+        if let Ok(mut cache) = cache.lock() {
+            cache.clear();
+        }
+    }
+}
+
 fn handle_rescan(app: &AppHandle, project_id: &str) -> ApiResponse {
     let project = match resolve_project(app, project_id) {
         Ok(project) => project,

@@ -737,6 +737,10 @@ async function runScheduledImportSweep(
   }
 }
 
+export function isScheduledImportScanning(): boolean {
+  return scanning
+}
+
 export function stopScheduledImport(): void {
   activeRunId += 1
   if (scanTimer) {

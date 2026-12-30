@@ -28,6 +28,15 @@ pub struct CodexCliState {
     children: Arc<Mutex<HashMap<String, Child>>>,
 }
 
+impl CodexCliState {
+    pub fn has_active(&self) -> bool {
+        self.children
+            .try_lock()
+            .map(|children| !children.is_empty())
+            .unwrap_or(true)
+    }
+}
+
 #[derive(Serialize)]
 pub struct DetectResult {
     installed: bool,

@@ -102,6 +102,13 @@ impl AgentCancellationRegistry {
             .unwrap()
             .remove(&cancel_key(project_id, session_id, run_id));
     }
+
+    pub fn has_active(&self) -> bool {
+        self.tokens
+            .lock()
+            .map(|tokens| !tokens.is_empty())
+            .unwrap_or(true)
+    }
 }
 
 fn cancel_key(project_id: &str, session_id: &str, run_id: &str) -> String {

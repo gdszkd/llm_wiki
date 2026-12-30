@@ -9,6 +9,7 @@ mod proxy;
 mod server_bind;
 mod tray;
 mod types;
+pub(crate) mod webview_lifecycle;
 
 use panic_guard::run_guarded;
 use serde::{Deserialize, Serialize};
@@ -558,20 +559,13 @@ pub(crate) fn show_and_emit_main_window<R: tauri::Runtime>(window: &tauri::Webvi
     let _ = window.emit(WINDOW_VISIBILITY_EVENT, true);
 }
 
-pub(crate) fn hide_and_emit_main_window<R: tauri::Runtime>(window: &tauri::Window<R>) {
-    let _ = window.hide();
-    let _ = window.emit(WINDOW_VISIBILITY_EVENT, false);
-}
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     apply_linux_webkit_compat_env();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(window) = app.get_webview_window("main") {
-                show_and_emit_main_window(&window);
-            }
+            webview_lifecycle::show_or_recreate_main_window(app);
         }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
@@ -620,10 +614,12 @@ pub fn run() {
             app.manage(agent::cancel::AgentCancellationRegistry::default());
             app.manage(CloseBehaviorState(Mutex::new("minimize".to_string())));
             app.manage(TrayAvailabilityState(Mutex::new(false)));
+            app.manage(webview_lifecycle::WebviewLifecycleState::default());
             // Start the API before optional desktop integrations so the
             // backend is reachable if tray setup or another integration fails.
             clip_server::start_clip_server(app.handle().clone());
             api_server::start_api_server(app.handle().clone());
+            webview_lifecycle::start_lifecycle_monitor(app.handle().clone());
             let tray_available = match tray::create_tray(app.handle()) {
                 Ok(()) => true,
                 Err(err) => {
@@ -733,6 +729,9 @@ pub fn run() {
             commands::llm_models::fetch_provider_models,
             set_proxy_env,
             set_close_behavior,
+            webview_lifecycle::get_window_visibility,
+            webview_lifecycle::webview_mark_ready,
+            webview_lifecycle::report_background_activity,
         ])
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
@@ -743,13 +742,14 @@ pub fn run() {
                 match behavior.as_str() {
                     "exit" => {
                         tauri::async_runtime::spawn(async move {
+                            webview_lifecycle::mark_explicit_quit(&app);
                             let _ = win.destroy();
                             app.exit(0);
                         });
                     }
                     "minimize" => {
                         if tray_available(window) {
-                            hide_and_emit_main_window(window);
+                            webview_lifecycle::hide_main_window(window);
                         } else {
                             let _ = window.minimize();
                         }
@@ -771,10 +771,11 @@ pub fn run() {
                                 .blocking_show();
 
                             if confirmed {
+                                webview_lifecycle::mark_explicit_quit(&app);
                                 let _ = win.destroy();
                                 app.exit(0);
                             } else {
-                                hide_and_emit_main_window(&win);
+                                webview_lifecycle::hide_main_window(&win);
                             }
                         });
                     }
@@ -784,6 +785,12 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|app, event| {
+            if let tauri::RunEvent::ExitRequested { api, .. } = &event {
+                if webview_lifecycle::should_prevent_exit(app) {
+                    api.prevent_exit();
+                    return;
+                }
+            }
             #[cfg(target_os = "macos")]
             if let tauri::RunEvent::Reopen {
                 has_visible_windows,
@@ -791,10 +798,7 @@ pub fn run() {
             } = event
             {
                 if !has_visible_windows {
-                    use tauri::Manager;
-                    if let Some(window) = app.get_webview_window("main") {
-                        show_and_emit_main_window(&window);
-                    }
+                    webview_lifecycle::show_or_recreate_main_window(app);
                 }
             }
             let _ = (app, event); // suppress unused warnings on non-macOS

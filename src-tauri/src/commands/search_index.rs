@@ -923,6 +923,14 @@ fn project_index_key(project_path: &str) -> String {
     normalize_path(&resolved).trim_end_matches('/').to_string()
 }
 
+pub(crate) fn evict_all_project_indexes() {
+    if let Some(registry) = PROJECT_INDEXES.get() {
+        if let Ok(mut guard) = registry.lock() {
+            guard.clear();
+        }
+    }
+}
+
 pub(crate) fn invalidate_project_index_for_path(path: &Path) {
     crate::api_server::invalidate_graph_cache_for_path(path);
     let Some(registry) = PROJECT_INDEXES.get() else {

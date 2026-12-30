@@ -5,9 +5,7 @@ use tauri::{
 };
 
 fn show_main_window<R: Runtime>(app: &AppHandle<R>) {
-    if let Some(window) = app.get_webview_window("main") {
-        crate::show_and_emit_main_window(&window);
-    }
+    crate::webview_lifecycle::show_or_recreate_main_window(app);
 }
 
 pub fn create_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
@@ -22,6 +20,7 @@ pub fn create_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
         .on_menu_event(|app, event| match event.id().as_ref() {
             "show" => show_main_window(app),
             "quit" => {
+                crate::webview_lifecycle::mark_explicit_quit(app);
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.destroy();
                 }
