@@ -42,7 +42,7 @@ HOP_BY_HOP_HEADERS = frozenset(
     }
 )
 
-STANDBY_PROBE_PATHS = frozenset({"/health", "/v1/health", "/v1/tiers"})
+STANDBY_PROBE_PATHS = frozenset({"/health", "/v1/health", "/v1/tiers", "/v1/models"})
 STREAM_CHUNK_SIZE = 64 * 1024
 
 
@@ -325,6 +325,16 @@ def make_handler(manager: BackendManager, args: argparse.Namespace):
                     {
                         "tiers": [{"name": name, "available": True} for name in tier_list],
                         "default_tier": args.tier,
+                        "standby": True,
+                    },
+                )
+                return True
+            if path_only == "/v1/models":
+                self._send_json(
+                    200,
+                    {
+                        "object": "list",
+                        "data": [],
                         "standby": True,
                     },
                 )
